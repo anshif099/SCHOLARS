@@ -2,6 +2,7 @@ package com.cloudwebrtc.webrtc.record;
 
 import android.annotation.SuppressLint;
 import android.os.SystemClock;
+import android.util.Log;
 
 import org.webrtc.audio.JavaAudioDeviceModule.SamplesReadyCallback;
 import org.webrtc.audio.JavaAudioDeviceModule.AudioSamples;
@@ -35,11 +36,7 @@ public class AudioSamplesInterceptor implements SamplesReadyCallback, RecorderAu
                 && SystemClock.elapsedRealtime() - lastNativeSample <= FALLBACK_SUPPRESSION_MS) {
             return;
         }
-        synchronized (callbacks) {
-            for (SamplesReadyCallback callback : callbacks.values()) {
-                callback.onWebRtcAudioRecordSamplesReady(audioSamples);
-            }
-        }
+        dispatch(audioSamples);
     }
 
     @Override
@@ -52,9 +49,21 @@ public class AudioSamplesInterceptor implements SamplesReadyCallback, RecorderAu
                 // ignore
             }
         }
+        dispatch(audioSamples);
+    }
+
+    private void dispatch(AudioSamples audioSamples) {
+        SamplesReadyCallback[] snapshot;
         synchronized (callbacks) {
-            for (SamplesReadyCallback callback : callbacks.values()) {
+            snapshot = callbacks.values().toArray(new SamplesReadyCallback[0]);
+        }
+        // Recorder failures must never escape onto WebRTC's microphone thread.
+        // Do not hold the registry lock while recording work is running either.
+        for (SamplesReadyCallback callback : snapshot) {
+            try {
                 callback.onWebRtcAudioRecordSamplesReady(audioSamples);
+            } catch (RuntimeException error) {
+                Log.e("AudioSamplesInterceptor", "Recording audio callback failed", error);
             }
         }
     }

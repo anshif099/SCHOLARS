@@ -1,5 +1,7 @@
 package com.cloudwebrtc.webrtc.audio;
 
+import android.util.Log;
+
 import org.webrtc.audio.JavaAudioDeviceModule;
 
 import java.util.ArrayList;
@@ -31,7 +33,11 @@ public class PlaybackSamplesReadyCallbackAdapter
                     new JavaAudioDeviceModule.PlaybackSamplesReadyCallback[0]);
         }
         for (JavaAudioDeviceModule.PlaybackSamplesReadyCallback callback : snapshot) {
-            callback.onWebRtcAudioTrackSamplesReady(audioSamples);
+            try {
+                callback.onWebRtcAudioTrackSamplesReady(audioSamples);
+            } catch (RuntimeException error) {
+                Log.e("PlaybackSamplesAdapter", "Recording playback callback failed", error);
+            }
         }
     }
 }

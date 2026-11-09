@@ -15,6 +15,7 @@ import org.webrtc.JavaI420Buffer;
 import org.webrtc.PeerConnectionFactory;
 import org.webrtc.VideoFrame;
 import org.webrtc.audio.JavaAudioDeviceModule;
+import com.cloudwebrtc.webrtc.audio.PlaybackSamplesReadyCallbackAdapter;
 
 import java.io.File;
 import java.nio.ByteBuffer;
@@ -32,6 +33,7 @@ public class RecordingMediaTestRunner extends Instrumentation {
         Bundle result = new Bundle();
         EglBase egl = null;
         try {
+            verifyRecorderFailureIsolation();
             PeerConnectionFactory.initialize(PeerConnectionFactory.InitializationOptions
                     .builder(getTargetContext()).createInitializationOptions());
             egl = EglBase.create();
@@ -60,6 +62,24 @@ public class RecordingMediaTestRunner extends Instrumentation {
         } finally {
             if (egl != null) egl.release();
         }
+    }
+
+    private static void verifyRecorderFailureIsolation() throws Exception {
+        AudioSamplesInterceptor input = new AudioSamplesInterceptor();
+        PlaybackSamplesReadyCallbackAdapter output = new PlaybackSamplesReadyCallbackAdapter();
+        int[] received = {0, 0};
+        input.attachCallback(1, samples -> { throw new IllegalStateException("Recorder failed"); });
+        input.attachCallback(2, samples -> received[0]++);
+        output.addCallback(samples -> { throw new IllegalStateException("Recorder failed"); });
+        output.addCallback(samples -> received[1]++);
+        JavaAudioDeviceModule.AudioSamples samples = new JavaAudioDeviceModule.AudioSamples(
+                AudioFormat.ENCODING_PCM_16BIT, 1, 48000, new byte[960]);
+        for (int i = 0; i < 10; i++) {
+            input.onWebRtcAudioRecordSamplesReady(samples);
+            output.onWebRtcAudioTrackSamplesReady(samples);
+        }
+        require(received[0] == 10, "Recorder failure interrupted microphone callbacks");
+        require(received[1] == 10, "Recorder failure interrupted playback callbacks");
     }
 
     private void record(File directory, String name, EglBase.Context egl,

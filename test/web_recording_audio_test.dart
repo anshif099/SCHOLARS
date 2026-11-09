@@ -4,6 +4,7 @@ library;
 import 'dart:async';
 import 'dart:js_interop';
 import 'dart:math' as math;
+import 'dart:typed_data';
 
 import 'package:dart_webrtc/src/media_stream_impl.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -21,6 +22,30 @@ void main() {
       oscillator.start();
       await context.resume().toDart.timeout(const Duration(seconds: 5));
 
+      // Observe the original live microphone stream independently of the
+      // recording mixer. Starting/stopping recording must not silence it.
+      final liveSource = context.createMediaStreamSource(destination.stream);
+      final liveAnalyser = context.createAnalyser()..fftSize = 2048;
+      liveSource.connect(liveAnalyser);
+      Future<void> expectLiveAudio(String phase) async {
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+        final values = Float32List(liveAnalyser.fftSize);
+        liveAnalyser.getFloatTimeDomainData(values.toJS);
+        final energy = values.fold<double>(
+          0,
+          (sum, value) => sum + value * value,
+        );
+        expect(
+          math.sqrt(energy / values.length),
+          greaterThan(0.05),
+          reason: 'Live teacher audio was silenced $phase',
+        );
+        for (final track in destination.stream.getAudioTracks().toDart) {
+          expect(track.enabled, isTrue);
+          expect(track.readyState, 'live');
+        }
+      }
+
       final canvas = web.HTMLCanvasElement()
         ..width = 160
         ..height = 90;
@@ -36,13 +61,18 @@ void main() {
       });
       final recorder = WebRecordingHelper();
       try {
+        await expectLiveAudio('before recording');
         await recorder.start(null, MediaStreamWeb(stream, 'local'));
+        await expectLiveAudio('when recording starts');
         await Future<void>.delayed(const Duration(milliseconds: 1500));
         await recorder.setPaused(true);
+        await expectLiveAudio('while recording is paused');
         await Future<void>.delayed(const Duration(seconds: 2));
         await recorder.setPaused(false);
+        await expectLiveAudio('when recording resumes');
         await Future<void>.delayed(const Duration(milliseconds: 1500));
         final blob = await recorder.stop() as web.Blob;
+        await expectLiveAudio('after recording stops');
         expect(blob.size, greaterThan(0));
         final data = await blob.arrayBuffer().toDart;
         final audio = await context.decodeAudioData(data).toDart;

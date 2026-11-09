@@ -606,13 +606,6 @@ class VideoFileRenderer implements VideoSink, SamplesReadyCallback {
     public void onWebRtcAudioRecordSamplesReady(JavaAudioDeviceModule.AudioSamples audioSamples) {
         if (!isRunning || audioTrackUnavailable || audioThreadHandler == null)
             return;
-        final JavaAudioDeviceModule.AudioSamples recordingSamples;
-        try {
-            recordingSamples = RecordingAudioFormat.normalize(audioSamples);
-        } catch (RuntimeException error) {
-            Log.e(TAG, "Unsupported recording audio input", error);
-            return;
-        }
         final long capturedAtNs = recordingTimeNs();
         if (capturedAtNs < 0) return;
         final long capturedAtUs = capturedAtNs / 1000L;
@@ -621,8 +614,16 @@ class VideoFileRenderer implements VideoSink, SamplesReadyCallback {
             pendingAudioSamples.decrementAndGet();
             return;
         }
+        // WebRTC reuses capture buffers. Own the PCM before returning and do
+        // resampling/channel conversion on the recorder thread, not the live mic.
+        final JavaAudioDeviceModule.AudioSamples ownedSamples =
+                new JavaAudioDeviceModule.AudioSamples(
+                        audioSamples.getAudioFormat(), audioSamples.getChannelCount(),
+                        audioSamples.getSampleRate(), audioSamples.getData().clone());
         if (!audioThreadHandler.post(() -> {
           try {
+            final JavaAudioDeviceModule.AudioSamples recordingSamples =
+                    RecordingAudioFormat.normalize(ownedSamples);
             if (audioEncoder == null) {
                 MediaFormat format = new MediaFormat();
                 format.setString(MediaFormat.KEY_MIME, "audio/mp4a-latm");

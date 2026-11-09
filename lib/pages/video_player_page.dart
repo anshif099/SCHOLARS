@@ -714,6 +714,37 @@ class _VideoPlayerPageState extends State<VideoPlayerPage> {
                 child: _buildPresentation(_activePresentation!),
               ),
             ),
+          // Shared notes cover Chewie's central play button. Keep a transport
+          // control above the document, including when browser autoplay is blocked.
+          Positioned(
+            right: 12,
+            bottom: 84,
+            child: ValueListenableBuilder<VideoPlayerValue>(
+              valueListenable: chewieController.videoPlayerController,
+              builder: (context, value, child) => FloatingActionButton.small(
+                heroTag: null,
+                tooltip: value.isPlaying ? 'Pause video' : 'Play video',
+                backgroundColor: Colors.black87,
+                foregroundColor: Colors.white,
+                onPressed: () async {
+                  final controller = chewieController.videoPlayerController;
+                  try {
+                    if (controller.value.isPlaying) {
+                      await controller.pause();
+                    } else {
+                      await controller.play();
+                    }
+                  } catch (error) {
+                    _showPlaybackError(
+                      'Playback could not start. Please try again.',
+                      details: error.toString(),
+                    );
+                  }
+                },
+                child: Icon(value.isPlaying ? Icons.pause : Icons.play_arrow),
+              ),
+            ),
+          ),
         ],
       ),
     );

@@ -218,6 +218,19 @@ class _WebmVideoPlayerPageState extends State<WebmVideoPlayerPage> {
       background: #111318;
       pointer-events: none;
     }
+    #playbackToggle {
+      position: absolute;
+      z-index: 4;
+      right: 12px;
+      bottom: 76px;
+      padding: 12px 18px;
+      border: 1px solid white;
+      border-radius: 24px;
+      background: rgba(0,0,0,.85);
+      color: white;
+      font: 600 16px Arial, sans-serif;
+      cursor: pointer;
+    }
     #presentationHeader {
       height: 44px;
       display: flex;
@@ -274,6 +287,7 @@ class _WebmVideoPlayerPageState extends State<WebmVideoPlayerPage> {
     src="$safeUrl">
     Your browser does not support HTML5 video.
   </video>
+  <button id="playbackToggle" type="button" aria-label="Play video">Play</button>
   <div id="presentation">
     <div id="presentationHeader">
       <span id="presentationName">Shared note</span>
@@ -289,6 +303,29 @@ class _WebmVideoPlayerPageState extends State<WebmVideoPlayerPage> {
   </div>
   <script>
     var v = document.getElementById('vid');
+    var playbackToggle = document.getElementById('playbackToggle');
+    function updatePlaybackToggle() {
+      playbackToggle.textContent = v.paused ? 'Play' : 'Pause';
+      playbackToggle.setAttribute('aria-label', v.paused ? 'Play video' : 'Pause video');
+    }
+    playbackToggle.addEventListener('click', function() {
+      if (!v.paused) {
+        v.pause();
+        return;
+      }
+      v.play().catch(function(error) {
+        updatePlaybackToggle();
+        if (error.name !== 'NotAllowedError' && error.name !== 'AbortError') {
+          reportStatus('error', error.message);
+        }
+      });
+    });
+    v.addEventListener('play', updatePlaybackToggle);
+    v.addEventListener('pause', function() {
+      updatePlaybackToggle();
+      reportStatus('ready');
+    });
+    v.addEventListener('ended', updatePlaybackToggle);
     var events = $eventsJson;
     var activeEventIndex = -2;
     var presentation = document.getElementById('presentation');
@@ -449,7 +486,8 @@ class _WebmVideoPlayerPageState extends State<WebmVideoPlayerPage> {
       reportStatus('ready');
       syncPresentation();
       v.play().catch(function() {
-        // Autoplay may be blocked — user can tap play manually
+        // Keep the explicit button available when audible autoplay is blocked.
+        updatePlaybackToggle();
       });
     });
     v.addEventListener('canplay', function() { reportStatus('ready'); });
