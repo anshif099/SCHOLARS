@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:ui';
 import 'package:flutter/foundation.dart';
@@ -12,6 +13,7 @@ import '../services/firebase_upload_auth_service.dart';
 import '../components/recording_upload_controls.dart';
 import '../components/recording_upload_summary.dart';
 import '../services/recording_playback_policy.dart';
+import '../services/subject_recordings.dart';
 import '../theme/app_theme.dart';
 import 'landing_page.dart';
 import 'live_video_room_page.dart';
@@ -67,7 +69,60 @@ class TeacherDashboardPage extends StatefulWidget {
 }
 
 class _TeacherDashboardPageState extends State<TeacherDashboardPage> {
+  Stream<List<Map<String, dynamic>>> _watchAssignedStudents() {
+    final students = FirebaseDatabase.instance.ref('students');
+    final teacher = widget.teacherData;
+    final isCommon = teacher['is_common'] == true;
+    final targetType = teacher['target_type'];
+    if (isCommon && targetType != 'student' && targetType != 'class') {
+      return Stream.value([]);
+    }
+    final byStudent = isCommon && targetType == 'student';
+    final assignments = byStudent
+        ? teacher['student_ids']
+        : teacher['class_ids'];
+    final ids = isCommon
+        ? (assignments is Map
+              ? assignments.keys.whereType<String>()
+              : <String>[])
+        : [if (teacher['class_id'] case final String id) id];
+    final queries = [
+      for (final id in ids)
+        if (id.isNotEmpty)
+          byStudent
+              ? students.child(id)
+              : students.orderByChild('class_id').equalTo(id),
+    ];
+    if (queries.isEmpty) return Stream.value([]);
+
+    return Stream.multi((controller) {
+      final rowsByQuery = <int, List<Map<String, dynamic>>>{};
+      final subscriptions = [
+        for (final (index, query) in queries.indexed)
+          query.onValue.listen((event) {
+            final snapshots = byStudent
+                ? [event.snapshot]
+                : event.snapshot.children;
+            rowsByQuery[index] = [
+              for (final child in snapshots)
+                if (child.value case final Map data)
+                  {...Map<String, dynamic>.from(data), 'key': child.key},
+            ];
+            if (rowsByQuery.length == queries.length) {
+              controller.add(
+                rowsByQuery.values.expand((rows) => rows).toList(),
+              );
+            }
+          }, onError: controller.addError),
+      ];
+      controller.onCancel = () async {
+        await Future.wait(subscriptions.map((sub) => sub.cancel()));
+      };
+    });
+  }
+
   int _selectedIndex = 0;
+  bool _isStartingLiveClass = false;
   String? _selectedSubjectId;
   final _topicController = TextEditingController();
 
@@ -668,51 +723,10 @@ class _TeacherDashboardPageState extends State<TeacherDashboardPage> {
           ),
         ),
         const SizedBox(height: 16),
-        // Stream my students count
-        StreamBuilder<DatabaseEvent>(
-          stream: widget.teacherData['is_common'] == true
-              ? FirebaseDatabase.instance.ref().child('students').onValue
-              : FirebaseDatabase.instance
-                    .ref()
-                    .child('students')
-                    .orderByChild('class_id')
-                    .equalTo(widget.teacherData['class_id'])
-                    .onValue,
+        FreshStreamBuilder<List<Map<String, dynamic>>>(
+          streamFactory: _watchAssignedStudents,
           builder: (context, snapshot) {
-            int studentsCount = 0;
-            if (snapshot.hasData && snapshot.data!.snapshot.value != null) {
-              final rawMap = snapshot.data!.snapshot.value as Map;
-              if (widget.teacherData['is_common'] == true) {
-                final targetType = widget.teacherData['target_type']
-                    ?.toString();
-                if (targetType == 'class') {
-                  final classIdsMap = widget.teacherData['class_ids'] as Map?;
-                  if (classIdsMap != null) {
-                    studentsCount = rawMap.values.where((s) {
-                      if (s is Map) {
-                        final cid = s['class_id']?.toString();
-                        return cid != null && classIdsMap.containsKey(cid);
-                      }
-                      return false;
-                    }).length;
-                  }
-                } else if (targetType == 'student') {
-                  final studentIdsMap =
-                      widget.teacherData['student_ids'] as Map?;
-                  if (studentIdsMap != null) {
-                    studentsCount = rawMap.values.where((s) {
-                      if (s is Map) {
-                        final skey = s['key']?.toString();
-                        return skey != null && studentIdsMap.containsKey(skey);
-                      }
-                      return false;
-                    }).length;
-                  }
-                }
-              } else {
-                studentsCount = rawMap.length;
-              }
-            }
+            final studentsCount = snapshot.data?.length ?? 0;
             return Row(
               children: [
                 Expanded(
@@ -972,15 +986,8 @@ class _TeacherDashboardPageState extends State<TeacherDashboardPage> {
           ),
         ),
         Expanded(
-          child: StreamBuilder<DatabaseEvent>(
-            stream: widget.teacherData['is_common'] == true
-                ? FirebaseDatabase.instance.ref().child('students').onValue
-                : FirebaseDatabase.instance
-                      .ref()
-                      .child('students')
-                      .orderByChild('class_id')
-                      .equalTo(widget.teacherData['class_id'])
-                      .onValue,
+          child: FreshStreamBuilder<List<Map<String, dynamic>>>(
+            streamFactory: _watchAssignedStudents,
             builder: (context, snapshot) {
               if (snapshot.connectionState == ConnectionState.waiting) {
                 return const Center(child: CircularProgressIndicator());
@@ -988,54 +995,8 @@ class _TeacherDashboardPageState extends State<TeacherDashboardPage> {
               if (snapshot.hasError) {
                 return Center(child: Text('Error: ${snapshot.error}'));
               }
-              if (!snapshot.hasData || snapshot.data!.snapshot.value == null) {
-                return Center(
-                  child: Text(
-                    'No students assigned to your class yet.',
-                    style: GoogleFonts.poppins(color: AppColors.textLight),
-                  ),
-                );
-              }
 
-              final map = Map<dynamic, dynamic>.from(
-                snapshot.data!.snapshot.value as Map,
-              );
-              var students = map.entries.map((e) {
-                return {
-                  'key': e.key,
-                  ...Map<String, dynamic>.from(e.value as Map),
-                };
-              }).toList();
-
-              if (widget.teacherData['is_common'] == true) {
-                final targetType = widget.teacherData['target_type']
-                    ?.toString();
-                if (targetType == 'class') {
-                  final classIdsMap = widget.teacherData['class_ids'] as Map?;
-                  if (classIdsMap != null) {
-                    students = students.where((s) {
-                      final cid = s['class_id']?.toString();
-                      return cid != null && classIdsMap.containsKey(cid);
-                    }).toList();
-                  } else {
-                    students = [];
-                  }
-                } else if (targetType == 'student') {
-                  final studentIdsMap =
-                      widget.teacherData['student_ids'] as Map?;
-                  if (studentIdsMap != null) {
-                    students = students.where((s) {
-                      final skey = s['key']?.toString();
-                      return skey != null && studentIdsMap.containsKey(skey);
-                    }).toList();
-                  } else {
-                    students = [];
-                  }
-                } else {
-                  students = [];
-                }
-              }
-
+              final students = [...?snapshot.data];
               if (students.isEmpty) {
                 return Center(
                   child: Text(
@@ -1329,15 +1290,16 @@ class _TeacherDashboardPageState extends State<TeacherDashboardPage> {
 
   Widget _buildRecordedClassesList() {
     final classId = widget.teacherData['class_id'] ?? '';
-    return StreamBuilder<DatabaseEvent>(
-      stream: FirebaseDatabase.instance
+    if (classId.isEmpty) return const SizedBox.shrink();
+    return FreshStreamBuilder<DatabaseEvent>(
+      streamFactory: () => FirebaseDatabase.instance
           .ref()
           .child('subjects')
           .child(classId)
           .onValue,
       builder: (context, subjectsSnapshot) {
-        return StreamBuilder<DatabaseEvent>(
-          stream: FirebaseDatabase.instance
+        return FreshStreamBuilder<DatabaseEvent>(
+          streamFactory: () => FirebaseDatabase.instance
               .ref()
               .child('recorded_classes')
               .child(classId)
@@ -1772,12 +1734,28 @@ class _TeacherDashboardPageState extends State<TeacherDashboardPage> {
                               ? 'class_1'
                               : sanitizedClassId;
 
+                          if (_isStartingLiveClass ||
+                              LiveVideoRoomPage.hasTeacherSession(classId)) {
+                            PermissionService.stopPreparedStream(
+                              access.preparedStream,
+                            );
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              const SnackBar(
+                                content: Text(
+                                  'Wait for the previous live class to close.',
+                                ),
+                              ),
+                            );
+                            return;
+                          }
+
                           final topic = _topicController.text.trim().isEmpty
                               ? 'General Class'
                               : _topicController.text.trim();
                           final teacherName = widget.teacherData['name']
                               ?.toString();
 
+                          _isStartingLiveClass = true;
                           try {
                             final classData = <String, dynamic>{
                               'is_live': false,
@@ -1839,6 +1817,8 @@ class _TeacherDashboardPageState extends State<TeacherDashboardPage> {
                                 ),
                               );
                             }
+                          } finally {
+                            _isStartingLiveClass = false;
                           }
                         }
                       : null,
@@ -2755,12 +2735,9 @@ class _SubjectRecordingsPageState extends State<SubjectRecordingsPage> {
 
           Expanded(
             child: _selectedTab == 'lectures'
-                ? FreshStreamBuilder<DatabaseEvent>(
-                    streamFactory: () => FirebaseDatabase.instance
-                        .ref()
-                        .child('recorded_classes')
-                        .child(widget.classId)
-                        .onValue,
+                ? FreshStreamBuilder<List<Map<dynamic, dynamic>>>(
+                    streamFactory: () =>
+                        watchSubjectRecordings(widget.classId, widget.subjectKey),
                     builder: (context, snapshot) {
                       if (snapshot.connectionState == ConnectionState.waiting) {
                         return const Center(child: CircularProgressIndicator());
@@ -2769,29 +2746,7 @@ class _SubjectRecordingsPageState extends State<SubjectRecordingsPage> {
                         return Center(child: Text('Error: ${snapshot.error}'));
                       }
 
-                      List<Map<dynamic, dynamic>> recordings = [];
-                      if (snapshot.hasData &&
-                          snapshot.data!.snapshot.value != null) {
-                        final map = Map<dynamic, dynamic>.from(
-                          snapshot.data!.snapshot.value as Map,
-                        );
-                        recordings = map.entries.map((e) {
-                          return {
-                            'key': e.key,
-                            ...Map<dynamic, dynamic>.from(e.value),
-                          };
-                        }).toList();
-                      }
-
-                      // Filter by subjectKey
-                      recordings = recordings.where((rc) {
-                        final rSubId = rc['subject_id']?.toString() ?? '';
-                        final targetKey = widget.subjectKey;
-                        if (targetKey == 'general' || targetKey.isEmpty) {
-                          return rSubId.isEmpty || rSubId == 'general';
-                        }
-                        return rSubId == targetKey;
-                      }).toList();
+                      var recordings = [...?snapshot.data];
 
                       // Filter by search query
                       if (_searchQuery.isNotEmpty) {
@@ -3246,9 +3201,6 @@ class _SubjectRecordingsPageState extends State<SubjectRecordingsPage> {
                           .child('subject_notes')
                           .child(widget.classId)
                           .child(widget.subjectKey);
-                      if (!kIsWeb) {
-                        ref.keepSynced(true);
-                      }
                       return ref.onValue;
                     },
                     builder: (context, snapshot) {

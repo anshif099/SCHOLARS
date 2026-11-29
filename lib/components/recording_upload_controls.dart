@@ -30,16 +30,17 @@ class RecordingUploadControls extends StatelessWidget {
               Row(
                 children: [
                   Expanded(child: Text(job.label)),
-                  TextButton(
-                    onPressed: job.failed ? job.start : job.togglePause,
-                    child: Text(
-                      job.failed
-                          ? 'Retry'
-                          : job.paused
-                          ? 'Continue upload'
-                          : 'Pause',
+                  if (job.failed || !job.bytesUploaded)
+                    TextButton(
+                      onPressed: job.failed ? job.start : job.togglePause,
+                      child: Text(
+                        job.failed
+                            ? 'Retry'
+                            : job.paused
+                            ? 'Continue upload'
+                            : 'Pause',
+                      ),
                     ),
-                  ),
                 ],
               ),
             ],

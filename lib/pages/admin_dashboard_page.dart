@@ -41,8 +41,10 @@ class _AdminDashboardPageState extends State<AdminDashboardPage> {
       FirebaseDatabase.instance.ref().child('teachers');
   late final DatabaseReference _studentsRef =
       FirebaseDatabase.instance.ref().child('students');
-  late final Stream<DatabaseEvent> _teachersStream = _teachersRef.onValue.asBroadcastStream();
-  late final Stream<DatabaseEvent> _studentsStream = _studentsRef.onValue.asBroadcastStream();
+  late final Stream<DatabaseEvent> _teachersStream = _teachersRef.onValue
+      .asBroadcastStream(onCancel: (subscription) => subscription.cancel());
+  late final Stream<DatabaseEvent> _studentsStream = _studentsRef.onValue
+      .asBroadcastStream(onCancel: (subscription) => subscription.cancel());
 
   StreamSubscription<DatabaseEvent>? _teachersSubscription;
   StreamSubscription<DatabaseEvent>? _studentsSubscription;
@@ -2712,7 +2714,7 @@ class _AdminSettingsTabState extends State<_AdminSettingsTab> {
   final _targetClassIdsController = TextEditingController();
 
   late final Stream<DatabaseEvent> _teachersStream =
-      FirebaseDatabase.instance.ref().child('teachers').onValue.asBroadcastStream();
+      FirebaseDatabase.instance.ref('teachers').orderByChild('is_common').equalTo(true).onValue;
 
   String _targetType = 'class'; // 'class' or 'student'
   bool _isLoading = false;

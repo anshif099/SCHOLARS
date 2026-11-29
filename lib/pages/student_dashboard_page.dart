@@ -20,8 +20,8 @@ import 'package:url_launcher/url_launcher.dart';
 import 'note_image_viewer_page.dart';
 import '../services/firebase_upload_auth_service.dart';
 import '../services/student_class_access.dart';
-import '../services/live_class_lifecycle_policy.dart';
 import '../services/recording_playback_policy.dart';
+import '../services/subject_recordings.dart';
 import '../components/fresh_stream_builder.dart';
 import '../components/universal_image.dart';
 import '../components/camera_mic_access_dialog.dart';
@@ -69,7 +69,13 @@ class StudentDashboardPage extends StatefulWidget {
 
 class _StudentDashboardPageState extends State<StudentDashboardPage> {
   int _selectedIndex = 0;
-  final Set<String> _myCommonClassIds = {};
+  List<Map<dynamic, dynamic>> _commonClasses = [];
+  StreamSubscription<DatabaseEvent>? _commonClassesSub;
+  Set<String> get _myCommonClassIds => {
+    for (final data in _commonClasses)
+      if (data['class_id']?.toString() case final String id when id.isNotEmpty)
+        id,
+  };
   StreamSubscription<DatabaseEvent>? _teachersSub;
   bool _isLoggingOut = false;
   bool _isJoiningLiveCall = false;
@@ -98,48 +104,31 @@ class _StudentDashboardPageState extends State<StudentDashboardPage> {
       _ensureCallNotificationsReady(showResult: widget.showNotificationWarning);
     });
 
-    _teachersSub = FirebaseDatabase.instance
-        .ref()
-        .child('teachers')
+    final teachers = FirebaseDatabase.instance.ref('teachers');
+    final linkedTeacher = StudentClassAccess.teacherRef(widget.studentData);
+    final classId = widget.studentData['class_id']?.toString().trim();
+    if (classId != null && classId.isNotEmpty) {
+      final Query classCheck =
+          linkedTeacher?.child('class_id') ??
+          teachers.orderByChild('class_id').equalTo(classId).limitToFirst(1);
+      _teachersSub = classCheck.onValue.listen((event) {
+        if (!event.snapshot.exists) {
+          unawaited(_logoutIfClassDeleted());
+        }
+      });
+    }
+
+    _commonClassesSub = teachers
+        .orderByChild('is_common')
+        .equalTo(true)
         .onValue
         .listen((event) {
-          final teacherId = widget.studentData['teacher_id']?.toString();
-          final teachers = event.snapshot.value;
-          final classId = widget.studentData['class_id']?.toString().trim();
-          final classStillListed =
-              teachers is Map &&
-              teachers.values.any(
-                (value) =>
-                    value is Map &&
-                    value['class_id']?.toString().trim() == classId,
-              );
-          if ((teacherId != null &&
-                  teacherId.isNotEmpty &&
-                  (teachers is! Map || !teachers.containsKey(teacherId))) ||
-              ((teacherId == null || teacherId.isEmpty) && !classStillListed)) {
-            unawaited(_logoutIfClassDeleted());
-          }
-          if (event.snapshot.value != null) {
-            final Map<dynamic, dynamic> map = Map<dynamic, dynamic>.from(
-              event.snapshot.value as Map,
-            );
-            final newCommonIds = <String>{};
-            for (var entry in map.entries) {
-              final data = Map<dynamic, dynamic>.from(entry.value as Map);
-              if (data['is_common'] == true && _isStudentTargeted(data)) {
-                final classId = data['class_id']?.toString();
-                if (classId != null && classId.isNotEmpty) {
-                  newCommonIds.add(classId);
-                }
-              }
-            }
-            if (mounted) {
-              setState(() {
-                _myCommonClassIds.clear();
-                _myCommonClassIds.addAll(newCommonIds);
-              });
-            }
-          }
+          final classes = [
+            for (final child in event.snapshot.children)
+              if (child.value case final Map<dynamic, dynamic> data)
+                if (_isStudentTargeted(data)) {'key': child.key, ...data},
+          ];
+          if (mounted) setState(() => _commonClasses = classes);
         });
   }
 
@@ -164,28 +153,16 @@ class _StudentDashboardPageState extends State<StudentDashboardPage> {
   @override
   void dispose() {
     _teachersSub?.cancel();
+    _commonClassesSub?.cancel();
     super.dispose();
-  }
-
-  bool _shouldShowStudentJoinOption(Object? value) {
-    return LiveClassLifecyclePolicy.shouldShowStudentJoinOption(value);
   }
 
   Future<bool> _joinLiveClassIfAvailable(String classId) async {
     try {
-      final snapshot = await FirebaseDatabase.instance
-          .ref()
-          .child('live_classes')
-          .child(classId)
-          .get();
-      final value = snapshot.value;
-      if (!snapshot.exists ||
-          value is! Map ||
-          !_shouldShowStudentJoinOption(value)) {
-        return false;
-      }
-
-      await _joinCall(classId, value['topic']?.toString() ?? 'Live Class');
+      final liveClass = FirebaseDatabase.instance.ref('live_classes').child(classId);
+      if ((await liveClass.child('is_live').get()).value != true) return false;
+      final topic = await liveClass.child('topic').get();
+      await _joinCall(classId, topic.value?.toString() ?? 'Live Class');
       return true;
     } catch (error) {
       debugPrint('Live class availability check failed: $error');
@@ -572,125 +549,209 @@ class _StudentDashboardPageState extends State<StudentDashboardPage> {
     }
   }
 
-  Widget _buildCommonClassesSection() {
-    return StreamBuilder<DatabaseEvent>(
-      stream: FirebaseDatabase.instance.ref().child('teachers').onValue,
-      builder: (context, snapshot) {
-        if (!snapshot.hasData || snapshot.data!.snapshot.value == null) {
-          return const SizedBox.shrink();
-        }
-
-        final map = Map<dynamic, dynamic>.from(
-          snapshot.data!.snapshot.value as Map,
-        );
-        final commonClassesList = map.entries
-            .map((e) => {'key': e.key, ...Map<dynamic, dynamic>.from(e.value)})
-            .where(
-              (item) => item['is_common'] == true && _isStudentTargeted(item),
-            )
-            .toList();
-
-        if (commonClassesList.isEmpty) {
-          return const SizedBox.shrink();
-        }
-
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const SizedBox(height: 30),
-            Text(
-              'Common Classes',
-              style: GoogleFonts.poppins(
-                fontSize: 18,
-                fontWeight: FontWeight.bold,
-                color: AppColors.primaryNavy,
-              ),
-            ),
-            const SizedBox(height: 16),
-            SizedBox(
-              height: 140,
-              child: ListView.separated(
-                scrollDirection: Axis.horizontal,
-                physics: const BouncingScrollPhysics(),
-                itemCount: commonClassesList.length,
-                separatorBuilder: (_, _) => const SizedBox(width: 16),
-                itemBuilder: (context, index) {
-                  final commonClass = commonClassesList[index];
-                  final className = commonClass['course'] ?? 'Unnamed Class';
-                  final classId = commonClass['class_id'] ?? '';
-
-                  return GestureDetector(
-                    onTap: () {
-                      Navigator.of(context).push(
-                        MaterialPageRoute(
-                          builder: (_) => CommonClassSubjectsPage(
-                            commonClassName: className,
-                            commonClassId: classId,
-                            studentData: widget.studentData,
-                          ),
-                        ),
-                      );
-                    },
-                    child: Container(
-                      width: 150,
-                      padding: const EdgeInsets.all(16),
-                      decoration: BoxDecoration(
-                        color: AppColors.cardBackground,
-                        borderRadius: BorderRadius.circular(16),
-                        border: Border.all(color: AppColors.divider),
-                        boxShadow: [
-                          BoxShadow(
-                            color: AppColors.primaryNavy.withValues(
-                              alpha: 0.02,
-                            ),
-                            blurRadius: 8,
-                            offset: const Offset(0, 2),
-                          ),
-                        ],
+  Widget _buildLiveClassCard(String classId) {
+    final liveClass = FirebaseDatabase.instance
+        .ref('live_classes')
+        .child(classId);
+    return FreshStreamBuilder<DatabaseEvent>(
+      key: ValueKey(classId),
+      streamFactory: () => liveClass.child('is_live').onValue,
+      builder: (context, status) {
+        if (status.data?.snapshot.value != true) return const SizedBox.shrink();
+        return FreshStreamBuilder<DatabaseEvent>(
+          streamFactory: () => liveClass.child('topic').onValue,
+          builder: (context, topic) {
+            final liveTopic =
+                topic.data?.snapshot.value?.toString() ?? 'Live Class';
+            return Padding(
+              padding: const EdgeInsets.only(top: 24),
+              child: GestureDetector(
+                onTap: () async {
+                  if (!await _joinLiveClassIfAvailable(classId) && mounted) {
+                    _showNoLiveClass();
+                  }
+                },
+                child: Container(
+                  padding: const EdgeInsets.all(20),
+                  decoration: BoxDecoration(
+                    color: AppColors.accentRed.withValues(alpha: 0.1),
+                    borderRadius: BorderRadius.circular(20),
+                    border: Border.all(color: AppColors.accentRed, width: 2),
+                    boxShadow: [
+                      BoxShadow(
+                        color: AppColors.accentRed.withValues(alpha: 0.2),
+                        blurRadius: 15,
+                        offset: const Offset(0, 4),
                       ),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                        children: [
-                          const Icon(
-                            Icons.groups_rounded,
-                            color: Color(0xFF10B981),
-                            size: 40,
-                          ),
-                          Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                className,
-                                maxLines: 2,
-                                overflow: TextOverflow.ellipsis,
-                                style: GoogleFonts.poppins(
-                                  fontWeight: FontWeight.w600,
-                                  fontSize: 13,
-                                  color: AppColors.primaryNavy,
-                                  height: 1.2,
+                    ],
+                  ),
+                  child: Row(
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.all(12),
+                        decoration: const BoxDecoration(
+                          color: AppColors.accentRed,
+                          shape: BoxShape.circle,
+                        ),
+                        child: const Icon(
+                          Icons.videocam_rounded,
+                          color: Colors.white,
+                        ),
+                      ),
+                      const SizedBox(width: 16),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              children: [
+                                Container(
+                                  width: 8,
+                                  height: 8,
+                                  decoration: const BoxDecoration(
+                                    color: AppColors.accentRed,
+                                    shape: BoxShape.circle,
+                                  ),
                                 ),
-                              ),
-                              const SizedBox(height: 4),
-                              Text(
-                                'ID: $classId',
-                                style: GoogleFonts.poppins(
-                                  fontSize: 10,
-                                  color: AppColors.textLight,
+                                const SizedBox(width: 8),
+                                Text(
+                                  'LIVE NOW',
+                                  style: GoogleFonts.poppins(
+                                    fontWeight: FontWeight.bold,
+                                    fontSize: 13,
+                                    color: AppColors.accentRed,
+                                    letterSpacing: 1,
+                                  ),
                                 ),
+                              ],
+                            ),
+                            const SizedBox(height: 4),
+                            Text(
+                              liveTopic,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: GoogleFonts.poppins(
+                                fontSize: 16,
+                                fontWeight: FontWeight.bold,
+                                color: AppColors.primaryNavy,
                               ),
-                            ],
-                          ),
-                        ],
+                            ),
+                          ],
+                        ),
+                      ),
+                      const Icon(
+                        Icons.arrow_forward_ios_rounded,
+                        color: AppColors.accentRed,
+                        size: 18,
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            );
+          },
+        );
+      },
+    );
+  }
+
+  Widget _buildCommonClassesSection() {
+    final commonClassesList = _commonClasses;
+    if (commonClassesList.isEmpty) return const SizedBox.shrink();
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const SizedBox(height: 30),
+        Text(
+          'Common Classes',
+          style: GoogleFonts.poppins(
+            fontSize: 18,
+            fontWeight: FontWeight.bold,
+            color: AppColors.primaryNavy,
+          ),
+        ),
+        const SizedBox(height: 16),
+        SizedBox(
+          height: 140,
+          child: ListView.separated(
+            scrollDirection: Axis.horizontal,
+            physics: const BouncingScrollPhysics(),
+            itemCount: commonClassesList.length,
+            separatorBuilder: (_, _) => const SizedBox(width: 16),
+            itemBuilder: (context, index) {
+              final commonClass = commonClassesList[index];
+              final className = commonClass['course'] ?? 'Unnamed Class';
+              final classId = commonClass['class_id'] ?? '';
+
+              return GestureDetector(
+                onTap: () {
+                  Navigator.of(context).push(
+                    MaterialPageRoute(
+                      builder: (_) => CommonClassSubjectsPage(
+                        commonClassName: className,
+                        commonClassId: classId,
+                        studentData: widget.studentData,
                       ),
                     ),
                   );
                 },
-              ),
-            ),
-          ],
-        );
-      },
+                child: Container(
+                  width: 150,
+                  padding: const EdgeInsets.all(16),
+                  decoration: BoxDecoration(
+                    color: AppColors.cardBackground,
+                    borderRadius: BorderRadius.circular(16),
+                    border: Border.all(color: AppColors.divider),
+                    boxShadow: [
+                      BoxShadow(
+                        color: AppColors.primaryNavy.withValues(alpha: 0.02),
+                        blurRadius: 8,
+                        offset: const Offset(0, 2),
+                      ),
+                    ],
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      const Icon(
+                        Icons.groups_rounded,
+                        color: Color(0xFF10B981),
+                        size: 40,
+                      ),
+                      Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            className,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: GoogleFonts.poppins(
+                              fontWeight: FontWeight.w600,
+                              fontSize: 13,
+                              color: AppColors.primaryNavy,
+                              height: 1.2,
+                            ),
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            'ID: $classId',
+                            style: GoogleFonts.poppins(
+                              fontSize: 10,
+                              color: AppColors.textLight,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              );
+            },
+          ),
+        ),
+      ],
     );
   }
 
@@ -1077,132 +1138,11 @@ class _StudentDashboardPageState extends State<StudentDashboardPage> {
           },
         ),
 
-        // Live Class Stream Wrapper
-        StreamBuilder<DatabaseEvent>(
-          stream: FirebaseDatabase.instance.ref().child('live_classes').onValue,
-          builder: (context, snapshot) {
-            final List<Widget> liveCards = [];
-            final myMainClassId =
-                widget.studentData['class_id']?.toString() ?? '';
-
-            if (snapshot.hasData && snapshot.data!.snapshot.value != null) {
-              final parentMap = Map<dynamic, dynamic>.from(
-                snapshot.data!.snapshot.value as Map,
-              );
-              for (var entry in parentMap.entries) {
-                final classId = entry.key.toString();
-                final classData = Map<dynamic, dynamic>.from(
-                  entry.value as Map,
-                );
-
-                final isLive = _shouldShowStudentJoinOption(classData);
-                final liveTopic = classData['topic'] ?? 'Live Class';
-
-                if (isLive &&
-                    (classId == myMainClassId ||
-                        _myCommonClassIds.contains(classId))) {
-                  liveCards.add(
-                    Padding(
-                      padding: const EdgeInsets.only(top: 24),
-                      child: GestureDetector(
-                        onTap: () async {
-                          if (!await _joinLiveClassIfAvailable(classId) &&
-                              mounted) {
-                            _showNoLiveClass();
-                          }
-                        },
-                        child: Container(
-                          padding: const EdgeInsets.all(20),
-                          decoration: BoxDecoration(
-                            color: AppColors.accentRed.withValues(alpha: 0.1),
-                            borderRadius: BorderRadius.circular(20),
-                            border: Border.all(
-                              color: AppColors.accentRed,
-                              width: 2,
-                            ),
-                            boxShadow: [
-                              BoxShadow(
-                                color: AppColors.accentRed.withValues(
-                                  alpha: 0.2,
-                                ),
-                                blurRadius: 15,
-                                offset: const Offset(0, 4),
-                              ),
-                            ],
-                          ),
-                          child: Row(
-                            children: [
-                              Container(
-                                padding: const EdgeInsets.all(12),
-                                decoration: const BoxDecoration(
-                                  color: AppColors.accentRed,
-                                  shape: BoxShape.circle,
-                                ),
-                                child: const Icon(
-                                  Icons.videocam_rounded,
-                                  color: Colors.white,
-                                ),
-                              ),
-                              const SizedBox(width: 16),
-                              Expanded(
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    Row(
-                                      children: [
-                                        Container(
-                                          width: 8,
-                                          height: 8,
-                                          decoration: const BoxDecoration(
-                                            color: AppColors.accentRed,
-                                            shape: BoxShape.circle,
-                                          ),
-                                        ),
-                                        const SizedBox(width: 8),
-                                        Text(
-                                          'LIVE NOW',
-                                          style: GoogleFonts.poppins(
-                                            fontWeight: FontWeight.bold,
-                                            fontSize: 13,
-                                            color: AppColors.accentRed,
-                                            letterSpacing: 1,
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                    const SizedBox(height: 4),
-                                    Text(
-                                      liveTopic,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: GoogleFonts.poppins(
-                                        fontSize: 16,
-                                        fontWeight: FontWeight.bold,
-                                        color: AppColors.primaryNavy,
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                              const Icon(
-                                Icons.arrow_forward_ios_rounded,
-                                color: AppColors.accentRed,
-                                size: 18,
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ),
-                  );
-                }
-              }
-            }
-
-            if (liveCards.isEmpty) return const SizedBox.shrink();
-            return Column(children: liveCards);
-          },
-        ),
+        for (final classId in <String>{
+          widget.studentData['class_id']?.toString() ?? '',
+          ..._myCommonClassIds,
+        })
+          if (classId.isNotEmpty) _buildLiveClassCard(classId),
 
         const SizedBox(height: 30),
         Text(
@@ -1383,15 +1323,16 @@ class _StudentDashboardPageState extends State<StudentDashboardPage> {
 
   Widget _buildRecordedClassesList() {
     final classId = widget.studentData['class_id'] ?? '';
-    return StreamBuilder<DatabaseEvent>(
-      stream: FirebaseDatabase.instance
+    if (classId.isEmpty) return const SizedBox.shrink();
+    return FreshStreamBuilder<DatabaseEvent>(
+      streamFactory: () => FirebaseDatabase.instance
           .ref()
           .child('subjects')
           .child(classId)
           .onValue,
       builder: (context, subjectsSnapshot) {
-        return StreamBuilder<DatabaseEvent>(
-          stream: FirebaseDatabase.instance
+        return FreshStreamBuilder<DatabaseEvent>(
+          streamFactory: () => FirebaseDatabase.instance
               .ref()
               .child('recorded_classes')
               .child(classId)
@@ -2443,12 +2384,9 @@ class _SubjectRecordingsPageState extends State<SubjectRecordingsPage> {
 
           Expanded(
             child: _selectedTab == 'lectures'
-                ? FreshStreamBuilder<DatabaseEvent>(
-                    streamFactory: () => FirebaseDatabase.instance
-                        .ref()
-                        .child('recorded_classes')
-                        .child(widget.classId)
-                        .onValue,
+                ? FreshStreamBuilder<List<Map<dynamic, dynamic>>>(
+                    streamFactory: () =>
+                        watchSubjectRecordings(widget.classId, widget.subjectKey),
                     builder: (context, snapshot) {
                       if (snapshot.connectionState == ConnectionState.waiting) {
                         return const Center(child: CircularProgressIndicator());
@@ -2457,29 +2395,7 @@ class _SubjectRecordingsPageState extends State<SubjectRecordingsPage> {
                         return Center(child: Text('Error: ${snapshot.error}'));
                       }
 
-                      List<Map<dynamic, dynamic>> recordings = [];
-                      if (snapshot.hasData &&
-                          snapshot.data!.snapshot.value != null) {
-                        final map = Map<dynamic, dynamic>.from(
-                          snapshot.data!.snapshot.value as Map,
-                        );
-                        recordings = map.entries.map((e) {
-                          return {
-                            'key': e.key,
-                            ...Map<dynamic, dynamic>.from(e.value),
-                          };
-                        }).toList();
-                      }
-
-                      // Filter by subjectKey
-                      recordings = recordings.where((rc) {
-                        final rSubId = rc['subject_id']?.toString() ?? '';
-                        final targetKey = widget.subjectKey;
-                        if (targetKey == 'general' || targetKey.isEmpty) {
-                          return rSubId.isEmpty || rSubId == 'general';
-                        }
-                        return rSubId == targetKey;
-                      }).toList();
+                      var recordings = [...?snapshot.data];
 
                       // Filter by search query
                       if (_searchQuery.isNotEmpty) {
@@ -2930,9 +2846,6 @@ class _SubjectRecordingsPageState extends State<SubjectRecordingsPage> {
                           .child('subject_notes')
                           .child(widget.classId)
                           .child(widget.subjectKey);
-                      if (!kIsWeb) {
-                        ref.keepSynced(true);
-                      }
                       return ref.onValue;
                     },
                     builder: (context, snapshot) {
@@ -3126,15 +3039,15 @@ class CommonClassSubjectsPage extends StatelessWidget {
           ),
         ),
       ),
-      body: StreamBuilder<DatabaseEvent>(
-        stream: FirebaseDatabase.instance
+      body: FreshStreamBuilder<DatabaseEvent>(
+        streamFactory: () => FirebaseDatabase.instance
             .ref()
             .child('subjects')
             .child(commonClassId)
             .onValue,
         builder: (context, subjectsSnapshot) {
-          return StreamBuilder<DatabaseEvent>(
-            stream: FirebaseDatabase.instance
+          return FreshStreamBuilder<DatabaseEvent>(
+            streamFactory: () => FirebaseDatabase.instance
                 .ref()
                 .child('recorded_classes')
                 .child(commonClassId)

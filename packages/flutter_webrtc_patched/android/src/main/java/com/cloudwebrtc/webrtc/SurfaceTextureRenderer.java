@@ -1,6 +1,6 @@
 package com.cloudwebrtc.webrtc;
 
-import android.graphics.SurfaceTexture;
+import android.util.Log;
 import android.view.Surface;
 
 import org.webrtc.EglBase;
@@ -23,6 +23,7 @@ import io.flutter.view.TextureRegistry;
  * Interaction from SurfaceHolder lifecycle in surfaceCreated, surfaceChanged, and surfaceDestroyed.
  */
 public class SurfaceTextureRenderer extends EglRenderer {
+  private static final String TAG = "SurfaceTextureRenderer";
   // Callback for reporting renderer events. Read-only after initilization so no lock required.
   private RendererCommon.RendererEvents rendererEvents;
   private final Object layoutLock = new Object();
@@ -99,13 +100,23 @@ public class SurfaceTextureRenderer extends EglRenderer {
   @Override
   public void onFrame(VideoFrame frame) {
     synchronized (surfaceLock) {
-      if(surface == null) {
-        producer.setSize(frame.getRotatedWidth(),frame.getRotatedHeight());
-        surface = producer.getSurface();
-        createEglSurface(surface);
+      if (producer == null) return;
+      try {
+        if (surface == null) {
+          producer.setSize(frame.getRotatedWidth(), frame.getRotatedHeight());
+          final Surface nextSurface = producer.getSurface();
+          if (nextSurface == null || !nextSurface.isValid()) return;
+          createEglSurface(nextSurface);
+          surface = nextSurface;
+        }
+        updateFrameDimensionsAndReportEvents(frame);
+      } catch (RuntimeException error) {
+        // A producer can lose its surface while the activity changes state.
+        // Drop this frame and let the next surface callback recover rendering.
+        Log.w(TAG, "Video surface temporarily unavailable", error);
+        return;
       }
     }
-    updateFrameDimensionsAndReportEvents(frame);
     super.onFrame(frame);
   }
 
@@ -114,10 +125,21 @@ public class SurfaceTextureRenderer extends EglRenderer {
 
   private TextureRegistry.SurfaceProducer producer;
 
+  @Override
+  public void release() {
+    synchronized (surfaceLock) {
+      producer = null;
+      surface = null;
+    }
+    super.release();
+  }
+
   public void surfaceCreated(final TextureRegistry.SurfaceProducer producer) {
     ThreadUtils.checkIsOnMainThread();
-    this.producer = producer;
-    this.producer.setCallback(
+    synchronized (surfaceLock) {
+      this.producer = producer;
+    }
+    producer.setCallback(
             new TextureRegistry.SurfaceProducer.Callback() {
               @Override
               public void onSurfaceAvailable() {
@@ -126,15 +148,16 @@ public class SurfaceTextureRenderer extends EglRenderer {
 
               @Override
               public void onSurfaceCleanup() {
-                surfaceDestroyed();
+                surfaceDestroyed(producer);
               }
             }
     );
   }
 
-  public void surfaceDestroyed() {
+  private void surfaceDestroyed(TextureRegistry.SurfaceProducer currentProducer) {
     ThreadUtils.checkIsOnMainThread();
     synchronized (surfaceLock) {
+      if (producer != currentProducer || surface == null) return;
       final CountDownLatch completionLatch = new CountDownLatch(1);
       releaseEglSurface(completionLatch::countDown);
       ThreadUtils.awaitUninterruptibly(completionLatch);

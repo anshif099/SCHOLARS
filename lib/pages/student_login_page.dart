@@ -63,7 +63,7 @@ class _StudentLoginPageState extends State<StudentLoginPage>
     setState(() => _isLoading = true);
 
     try {
-      final studentData = await _findStudentByLoginId(loginId);
+      final studentData = await _findStudentByLoginId(loginId, _loginIdController.text.trim());
 
       if (studentData != null) {
         if (!await StudentClassAccess.exists(studentData)) {
@@ -115,59 +115,25 @@ class _StudentLoginPageState extends State<StudentLoginPage>
     }
   }
 
-  Future<Map<dynamic, dynamic>?> _findStudentByLoginId(String loginId) async {
-    final studentsRef = FirebaseDatabase.instance.ref().child('students');
-    final querySnapshot = await studentsRef
-        .orderByChild('login_id')
-        .equalTo(loginId)
-        .limitToFirst(1)
-        .get()
-        .timeout(const Duration(seconds: 15));
-
-    final exactMatch = _studentFromSnapshot(querySnapshot);
-    if (exactMatch != null) {
-      return exactMatch;
-    }
-
-    // Fallback for older records or phones that entered a unicode dash/spaces.
-    final snapshot = await studentsRef.get().timeout(
-      const Duration(seconds: 15),
-    );
-    final rawValue = snapshot.value;
-    if (rawValue is! Map) {
-      return null;
-    }
-
-    final students = Map<dynamic, dynamic>.from(rawValue);
-    for (final entry in students.entries) {
-      if (entry.value is! Map) {
-        continue;
-      }
-      final student = Map<dynamic, dynamic>.from(entry.value as Map);
-      if (_normalizeLoginId(student['login_id']?.toString() ?? '') == loginId) {
-        return {'key': entry.key, ...student};
+  Future<Map<dynamic, dynamic>?> _findStudentByLoginId(
+    String loginId,
+    String enteredId,
+  ) async {
+    final students = FirebaseDatabase.instance.ref('students');
+    // Try the canonical ID first, then the exact entered spelling for legacy IDs.
+    for (final candidate in {loginId, enteredId}) {
+      final snapshot = await students
+          .orderByChild('login_id')
+          .equalTo(candidate)
+          .limitToFirst(1)
+          .get()
+          .timeout(const Duration(seconds: 15));
+      for (final child in snapshot.children) {
+        if (child.value case final Map<dynamic, dynamic> data) {
+          return {'key': child.key, ...data};
+        }
       }
     }
-
-    return null;
-  }
-
-  Map<dynamic, dynamic>? _studentFromSnapshot(DataSnapshot snapshot) {
-    final rawValue = snapshot.value;
-    if (rawValue is! Map) {
-      return null;
-    }
-
-    final students = Map<dynamic, dynamic>.from(rawValue);
-    for (final entry in students.entries) {
-      if (entry.value is Map) {
-        return {
-          'key': entry.key,
-          ...Map<dynamic, dynamic>.from(entry.value as Map),
-        };
-      }
-    }
-
     return null;
   }
 

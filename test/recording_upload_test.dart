@@ -148,4 +148,68 @@ void main() {
       await network.close();
     },
   );
+
+  test('retry after a publish failure keeps the completed transfer', () async {
+    final task = TestUploadTask();
+    var transfers = 0;
+    var publishingAttempts = 0;
+    final publishRetry = Completer<bool>();
+    late RecordingUpload job;
+    job = RecordingUpload.forTesting(
+      'recording',
+      () async {
+        if (!job.bytesUploaded) {
+          transfers++;
+          await job.track(task);
+          job.markBytesUploaded();
+        }
+        publishingAttempts++;
+        return publishingAttempts == 1 ? false : publishRetry.future;
+      },
+      connections: const Stream.empty(),
+      keepAlive: (_) async {},
+    );
+    final run = job.start();
+    await flush();
+    task.completed.complete(TestSnapshot());
+    await run;
+    expect(job.label, 'Finishing failed. Tap Retry.');
+    expect(job.progress, 100);
+
+    final retry = job.start();
+    await flush();
+    expect(job.label, 'Finishing upload…');
+    await job.togglePause();
+    expect(job.paused, isFalse);
+    publishRetry.complete(true);
+    await retry;
+    expect(transfers, 1);
+    expect(publishingAttempts, 2);
+    expect(job.completed, isTrue);
+    await task.events.close();
+  });
+
+  test('a failed Storage task moves the job to a retryable state', () async {
+    final task = TestUploadTask();
+    late RecordingUpload job;
+    job = RecordingUpload.forTesting(
+      'recording',
+      () async {
+        await job.track(task);
+        return true;
+      },
+      connections: const Stream.empty(),
+      keepAlive: (_) async {},
+    );
+    final run = job.start();
+    await flush();
+    final error = StateError('Connection lost');
+    task.events.addError(error);
+    task.completed.completeError(error);
+    await run;
+    expect(job.failed, isTrue);
+    expect(job.running, isFalse);
+    expect(job.bytesUploaded, isFalse);
+    await task.events.close();
+  });
 }

@@ -182,18 +182,12 @@ class CallNotificationService {
 
     // Look up the student's class_id from the database.
     try {
-      final studentSnap = await FirebaseDatabase.instance
-          .ref()
-          .child('students')
+      final studentClass = await FirebaseDatabase.instance
+          .ref('students')
           .child(studentKey)
+          .child('class_id')
           .get();
-
-      if (!studentSnap.exists || studentSnap.value == null) {
-        return;
-      }
-
-      final studentMap = Map<String, dynamic>.from(studentSnap.value as Map);
-      final classId = studentMap['class_id']?.toString();
+      final classId = studentClass.value?.toString();
       if (classId == null || classId.isEmpty) {
         return;
       }
@@ -203,28 +197,62 @@ class CallNotificationService {
           .child('live_classes')
           .child(classId);
 
-      _liveClassSubscription = liveRef.onValue.listen((event) {
-        final rawValue = event.snapshot.value;
-        if (rawValue == null || rawValue is! Map) {
-          return;
-        }
+      const fields = [
+        'is_live',
+        'participants',
+        'topic',
+        'teacher_name',
+        'started_at',
+      ];
+      final liveData = <String, Object?>{};
+      String? lastNotifiedSession;
 
-        final liveData = Map<String, dynamic>.from(rawValue);
-        if (!LiveClassLifecyclePolicy.isJoinableSnapshot(liveData)) {
-          return;
-        }
+      _liveClassSubscription =
+          Stream<DatabaseEvent>.multi((controller) {
+            final subscriptions = [
+              for (final field in fields)
+                liveRef
+                    .child(field)
+                    .onValue
+                    .listen(controller.add, onError: controller.addError),
+            ];
+            controller.onCancel = () async {
+              await Future.wait(subscriptions.map((sub) => sub.cancel()));
+            };
+          }).listen(
+            (event) {
+              final field = event.snapshot.key;
+              if (field == null) return;
+              liveData[field] = event.snapshot.value;
+              if (liveData.length != fields.length) return;
+              if (liveData['is_live'] != true) {
+                lastNotifiedSession = null;
+                return;
+              }
+              if (!LiveClassLifecyclePolicy.isJoinableSnapshot(liveData)) {
+                return;
+              }
 
-        final callData = <String, dynamic>{
-          'classId': classId,
-          'topic': liveData['topic']?.toString() ?? 'Live Class',
-          'teacherName': liveData['teacher_name']?.toString() ?? 'Teacher',
-          'startedAt':
-              liveData['started_at']?.toString() ??
-              DateTime.now().millisecondsSinceEpoch.toString(),
-        };
+              final session = liveData['started_at']?.toString() ?? '';
+              if (session == lastNotifiedSession) return;
+              lastNotifiedSession = session;
 
-        unawaited(_showCallIfNew(callData));
-      });
+              final callData = <String, dynamic>{
+                'classId': classId,
+                'topic': liveData['topic']?.toString() ?? 'Live Class',
+                'teacherName':
+                    liveData['teacher_name']?.toString() ?? 'Teacher',
+                'startedAt':
+                    liveData['started_at']?.toString() ??
+                    DateTime.now().millisecondsSinceEpoch.toString(),
+              };
+
+              unawaited(_showCallIfNew(callData));
+            },
+            onError: (Object error) {
+              debugPrint('Live class notification listener failed: $error');
+            },
+          );
     } catch (_) {
       // Non-fatal – the FCM fallback path can still work.
     }

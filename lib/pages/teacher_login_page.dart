@@ -57,7 +57,12 @@ class _TeacherLoginPageState extends State<TeacherLoginPage> with SingleTickerPr
     setState(() => _isLoading = true);
 
     try {
-      final snapshot = await FirebaseDatabase.instance.ref().child('teachers').get();
+      final snapshot = await FirebaseDatabase.instance
+          .ref('teachers')
+          .orderByChild('class_id')
+          .equalTo(classId)
+          .limitToFirst(1)
+          .get();
       if (snapshot.value == null) {
         _showError('No teachers found. Invalid ID.');
         setState(() => _isLoading = false);

@@ -1,31 +1,44 @@
 {
   "rules": {
-    ".read": true,
+    ".read": false,
     ".write": false,
     "students": {
+      ".read": true,
       ".write": true,
       ".indexOn": ["login_id", "teacher_id", "class_id"]
     },
     "teachers": {
+      ".read": true,
       ".write": true,
-      ".indexOn": ["class_id"]
+      ".indexOn": ["class_id", "is_common"]
     },
     "notice": {
+      ".read": true,
       ".write": true
     },
     "live_classes": {
-      ".write": true
+      ".write": true,
+      "$classId": {
+        ".read": true
+      }
     },
     "subjects": {
-      ".write": true
+      ".write": true,
+      "$classId": {
+        ".read": true
+      }
     },
     "subject_notes": {
-      ".write": true
+      ".write": true,
+      "$classId": {
+        ".read": true
+      }
     },
     "recorded_classes": {
       ".write": true,
       "$classId": {
-        ".indexOn": ["date", "storage_path"]
+        ".read": true,
+        ".indexOn": ["date", "storage_path", "subject_id"]
       }
     }
   }

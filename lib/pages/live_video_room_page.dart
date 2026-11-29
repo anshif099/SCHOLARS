@@ -34,6 +34,9 @@ import '../services/live_class_ice_service.dart';
 class LiveVideoRoomPage extends StatefulWidget {
   static final Set<String> _activeSessionKeys = <String>{};
 
+  static bool hasTeacherSession(String classId) =>
+      _activeSessionKeys.contains('teacher:$classId');
+
   final bool isTeacher;
   final String classId;
   final String topic;
@@ -78,7 +81,8 @@ class _LiveVideoRoomPageState extends State<LiveVideoRoomPage>
   // comfortably above the native worst case, especially for long classes.
   static const Duration _recorderStopTimeout = Duration(seconds: 30);
   static const Duration _roomCleanupTimeout = Duration(seconds: 6);
-  static const Duration _uploadRetryLimit = Duration(hours: 24);
+  static const Duration _uploadRetryLimit = Duration(minutes: 5);
+  static const Duration _recordingMetadataTimeout = Duration(seconds: 30);
   static const Duration _studentReconnectDelay = Duration(seconds: 2);
   static const Duration _studentConnectTimeout = Duration(seconds: 12);
   static const Duration _remoteVideoFirstFrameTimeout = Duration(seconds: 10);
@@ -178,6 +182,7 @@ class _LiveVideoRoomPageState extends State<LiveVideoRoomPage>
   bool _isFrontCamera = true;
   bool _isSwitchingCamera = false;
   bool _renderersInitialized = false;
+  Future<void>? _localMediaSetup;
   bool _hasClaimedSession = false;
   bool _isProcessing = false;
   bool _isSavingRecording = false;
@@ -216,6 +221,8 @@ class _LiveVideoRoomPageState extends State<LiveVideoRoomPage>
   RTCPeerConnection? _loopbackConnectionA;
   RTCPeerConnection? _loopbackConnectionB;
   dynamic _webRecordedBlob;
+  bool _recordingUploadAttempted = false;
+  bool _recordingBytesUploaded = false;
   final _webRecordingHelper = WebRecordingHelper();
 
   String _statusMessage = '';
@@ -287,8 +294,9 @@ class _LiveVideoRoomPageState extends State<LiveVideoRoomPage>
 
   String get _remoteRole => widget.isTeacher ? 'student' : 'teacher';
 
-  String get _sessionKey =>
-      '$_localRole:${widget.classId}:$_localParticipantId';
+  String get _sessionKey => widget.isTeacher
+      ? 'teacher:${widget.classId}'
+      : '$_localRole:${widget.classId}:$_localParticipantId';
 
   DatabaseReference _sessionSignalRef(String peerId) {
     if (widget.isTeacher) {
@@ -389,15 +397,7 @@ class _LiveVideoRoomPageState extends State<LiveVideoRoomPage>
   }
 
   bool _claimSession() {
-    if (LiveVideoRoomPage._activeSessionKeys.contains(_sessionKey)) {
-      if (widget.isTeacher) {
-        LiveVideoRoomPage._activeSessionKeys.remove(_sessionKey);
-      } else {
-        return false;
-      }
-    }
-
-    LiveVideoRoomPage._activeSessionKeys.add(_sessionKey);
+    if (!LiveVideoRoomPage._activeSessionKeys.add(_sessionKey)) return false;
     _hasClaimedSession = true;
     return true;
   }
@@ -424,13 +424,20 @@ class _LiveVideoRoomPageState extends State<LiveVideoRoomPage>
     // Keep screen awake globally per user requirements
   }
 
+  bool get _canUseCallMedia => mounted && !_hasEndedCall && !_isCleaningUp;
+
   Future<void> _bootstrapCall() async {
     try {
       await _localRenderer.initialize();
+      if (!_canUseCallMedia) {
+        await _localRenderer.dispose();
+        return;
+      }
       _renderersInitialized = true;
 
       final granted =
           _localStream != null || await PermissionService.requestCameraAndMic();
+      if (!_canUseCallMedia) return;
       if (!granted) {
         await _failAndClose('Camera and microphone permissions are required.');
         return;
@@ -444,7 +451,15 @@ class _LiveVideoRoomPageState extends State<LiveVideoRoomPage>
         await _resetTeacherSession();
       }
 
-      await _setupLocalMedia();
+      if (!_canUseCallMedia) return;
+      final mediaSetup = _setupLocalMedia();
+      _localMediaSetup = mediaSetup;
+      try {
+        await mediaSetup;
+      } finally {
+        _localMediaSetup = null;
+      }
+      if (!_canUseCallMedia) return;
 
       if (WebRTC.platformIsIOS) {
         // getUserMedia and CallKit can both change AVAudioSession. Reassert the
@@ -458,6 +473,7 @@ class _LiveVideoRoomPageState extends State<LiveVideoRoomPage>
         await _sessionSignalRef(_localParticipantId).remove();
       }
 
+      if (!_canUseCallMedia) return;
       if (!WebRTC.platformIsWeb) {
         // Delay slightly to ensure AudioSwitchManager is active/started,
         // then force speakerphone and maximum call volume by default.
@@ -467,6 +483,7 @@ class _LiveVideoRoomPageState extends State<LiveVideoRoomPage>
       }
       _listenToParticipants();
       await _registerParticipant();
+      if (!_canUseCallMedia) return;
       _startParticipantHeartbeat();
       _startAudioLevelPolling();
       _listenForFirebaseConnectionChanges();
@@ -478,7 +495,9 @@ class _LiveVideoRoomPageState extends State<LiveVideoRoomPage>
         classId: widget.classId,
         participantId: _localParticipantId,
       );
+      if (!_canUseCallMedia) return;
       await _initializeMediaTransport();
+      if (!_canUseCallMedia) return;
       if (!widget.isTeacher) {
         _listenForClassStatus();
       }
@@ -496,7 +515,9 @@ class _LiveVideoRoomPageState extends State<LiveVideoRoomPage>
         });
       }
     } catch (error) {
-      await _failAndClose(_friendlyCallStartError(error));
+      if (_canUseCallMedia) {
+        await _failAndClose(_friendlyCallStartError(error));
+      }
     }
   }
 
@@ -824,30 +845,29 @@ class _LiveVideoRoomPageState extends State<LiveVideoRoomPage>
   }
 
   Future<void> _setupLocalMedia() async {
-    if (_localStream == null) {
+    var stream = _localStream;
+    if (stream == null) {
       if (kIsWeb) {
         try {
-          _localStream = await navigator.mediaDevices.getUserMedia(
-            <String, dynamic>{
-              'audio': _preferredWebAudioConstraints,
-              'video': <String, dynamic>{
-                'width': <String, dynamic>{'ideal': _callVideoWidth},
-                'height': <String, dynamic>{'ideal': _callVideoHeight},
-                'frameRate': <String, dynamic>{'ideal': _callVideoMaxFrameRate},
-                'facingMode': 'user',
-              },
+          stream = await navigator.mediaDevices.getUserMedia(<String, dynamic>{
+            'audio': _preferredWebAudioConstraints,
+            'video': <String, dynamic>{
+              'width': <String, dynamic>{'ideal': _callVideoWidth},
+              'height': <String, dynamic>{'ideal': _callVideoHeight},
+              'frameRate': <String, dynamic>{'ideal': _callVideoMaxFrameRate},
+              'facingMode': 'user',
             },
-          );
+          });
         } catch (_) {
           try {
-            _localStream = await navigator.mediaDevices.getUserMedia(
+            stream = await navigator.mediaDevices.getUserMedia(
               <String, dynamic>{
                 'audio': _preferredWebAudioConstraints,
                 'video': <String, dynamic>{'facingMode': 'user'},
               },
             );
           } catch (_) {
-            _localStream = await navigator.mediaDevices.getUserMedia(
+            stream = await navigator.mediaDevices.getUserMedia(
               <String, dynamic>{'audio': true, 'video': true},
             );
           }
@@ -868,21 +888,28 @@ class _LiveVideoRoomPageState extends State<LiveVideoRoomPage>
             'optional': <dynamic>[],
           },
         };
-        _localStream = await navigator.mediaDevices.getUserMedia(
-          mediaConstraints,
-        );
+        stream = await navigator.mediaDevices.getUserMedia(mediaConstraints);
       }
     }
 
-    _localAudioTrack = _localStream!.getAudioTracks().isNotEmpty
-        ? _localStream!.getAudioTracks().first
+    if (!_canUseCallMedia) {
+      if (!identical(stream, _localStream)) await _releaseLocalStream(stream);
+      return;
+    }
+    _localStream = stream;
+    _localAudioTrack = stream.getAudioTracks().isNotEmpty
+        ? stream.getAudioTracks().first
         : null;
-    _localVideoTrack = _localStream!.getVideoTracks().isNotEmpty
-        ? _localStream!.getVideoTracks().first
+    _localVideoTrack = stream.getVideoTracks().isNotEmpty
+        ? stream.getVideoTracks().first
         : null;
     _localAudioTrack?.enabled = !_isMicMuted;
     _localVideoTrack?.enabled = !_isVideoOff;
-    _localRenderer.srcObject = _localStream;
+    if (kIsWeb) {
+      _localRenderer.srcObject = stream;
+    } else {
+      await _localRenderer.setSrcObject(stream: stream);
+    }
   }
 
   Future<_PeerSession> _createPeerSession(
@@ -895,7 +922,7 @@ class _LiveVideoRoomPageState extends State<LiveVideoRoomPage>
     }
 
     final localStream = _localStream;
-    if (localStream == null) {
+    if (!_canUseCallMedia || localStream == null) {
       throw StateError('Local media is not ready.');
     }
 
@@ -904,10 +931,22 @@ class _LiveVideoRoomPageState extends State<LiveVideoRoomPage>
       remoteConnectionId: remoteConnectionId,
     );
     final peerConnection = await createPeerConnection(_rtcConfiguration);
+    if (!_canUseCallMedia) {
+      await peerConnection.dispose();
+      throw StateError('The class ended while connecting.');
+    }
+    final activeSession = _peerSessions[peerId];
+    if (activeSession != null) {
+      await peerConnection.dispose();
+      return activeSession;
+    }
     session.connection = peerConnection;
     _peerSessions[peerId] = session;
 
     for (final track in localStream.getTracks()) {
+      if (!_canAttachRemoteStream(session)) {
+        throw StateError('The class ended while attaching media.');
+      }
       final sender = await peerConnection.addTrack(track, localStream);
       if (track.kind == 'audio') {
         session.localAudioSender = sender;
@@ -1322,26 +1361,28 @@ class _LiveVideoRoomPageState extends State<LiveVideoRoomPage>
   }
 
   void _listenForClassStatus() {
-    _classStatusSub = _liveClassRef.onValue.listen(
-      (event) {
-        if (!mounted || widget.isTeacher) return;
+    _classStatusSub = _liveClassRef
+        .child('is_live')
+        .onValue
+        .listen(
+          (event) {
+            if (!mounted || widget.isTeacher) return;
 
-        final data = event.snapshot.value;
-        if (LiveClassLifecyclePolicy.isActiveSnapshot(data)) {
-          _classEndConfirmationTimer?.cancel();
-          _classEndConfirmationTimer = null;
-          return;
-        }
+            if (event.snapshot.value == true) {
+              _classEndConfirmationTimer?.cancel();
+              _classEndConfirmationTimer = null;
+              return;
+            }
 
-        // A brief Android network handoff can temporarily expose a stale,
-        // empty, or incomplete cached snapshot. Confirm every non-live value
-        // against the connected server before treating it as a teacher end.
-        _scheduleClassEndConfirmation();
-      },
-      onError: (Object error, StackTrace stackTrace) {
-        _reportNonFatalError('class status listener', error, stackTrace);
-      },
-    );
+            // A brief Android network handoff can temporarily expose a stale,
+            // empty, or incomplete cached snapshot. Confirm every non-live value
+            // against the connected server before treating it as a teacher end.
+            _scheduleClassEndConfirmation();
+          },
+          onError: (Object error, StackTrace stackTrace) {
+            _reportNonFatalError('class status listener', error, stackTrace);
+          },
+        );
   }
 
   void _scheduleClassEndConfirmation() {
@@ -1370,8 +1411,8 @@ class _LiveVideoRoomPageState extends State<LiveVideoRoomPage>
     }
 
     try {
-      final snapshot = await _liveClassRef.get();
-      final data = snapshot.value;
+      final snapshot = await _liveClassRef.child('is_live').get();
+      final data = {'is_live': snapshot.value};
       final shouldClose = LiveClassLifecyclePolicy.shouldCloseStudentRoom(
         firebaseConnected: true,
         classSnapshot: data,
@@ -1866,12 +1907,13 @@ class _LiveVideoRoomPageState extends State<LiveVideoRoomPage>
   }
 
   Future<void> _maximizeAndroidSpeakerVolume() async {
-    if (kIsWeb) {
+    if (kIsWeb || !_canUseCallMedia) {
       return;
     }
 
     try {
       await Helper.setSpeakerphoneOn(true);
+      if (!_canUseCallMedia) return;
       if (defaultTargetPlatform == TargetPlatform.android) {
         await _audioOutputChannel.invokeMethod<void>('maximizeSpeakerVolume');
       }
@@ -2184,6 +2226,8 @@ class _LiveVideoRoomPageState extends State<LiveVideoRoomPage>
       _recordingPausedAt = null;
       _recordingPausedDuration = Duration.zero;
       _recordingFinalized = false;
+      _recordingUploadAttempted = false;
+      _recordingBytesUploaded = false;
       _recordingFinalizationError = null;
       _recordedClassRef = null;
       _recordedAt = null;
@@ -2610,12 +2654,7 @@ class _LiveVideoRoomPageState extends State<LiveVideoRoomPage>
   }
 
   Future<void> _hideVideoViewsForTeardown() async {
-    if (_renderersInitialized) {
-      _localRenderer.srcObject = null;
-      for (final renderer in _remoteRenderers.values) {
-        renderer.srcObject = null;
-      }
-    }
+    await _detachVideoRenderers();
 
     if (!mounted) {
       return;
@@ -2746,7 +2785,6 @@ class _LiveVideoRoomPageState extends State<LiveVideoRoomPage>
       ).timeout(_roomCleanupTimeout);
     } on TimeoutException {
       debugPrint('Room cleanup timed out after $_roomCleanupTimeout');
-      _releaseSession();
     }
 
     if (mounted && Navigator.of(context).canPop()) {
@@ -2781,7 +2819,7 @@ class _LiveVideoRoomPageState extends State<LiveVideoRoomPage>
       bool required = false,
     }) async {
       try {
-        await recordedRef.update(values);
+        await recordedRef.update(values).timeout(_recordingMetadataTimeout);
       } catch (e) {
         debugPrint('Failed to update recorded_classes metadata: $e');
         if (required) rethrow;
@@ -2789,6 +2827,11 @@ class _LiveVideoRoomPageState extends State<LiveVideoRoomPage>
     }
 
     Future<void> markRecordingFailed(String status, String error) async {
+      // A failed metadata write must not make a completed file upload fail.
+      if (_recordingBytesUploaded) {
+        debugPrint('Could not finish publishing recording: $error');
+        return;
+      }
       uploadStatus = status;
       uploadError = error;
       await updateRecordedClass(<String, dynamic>{
@@ -2801,92 +2844,88 @@ class _LiveVideoRoomPageState extends State<LiveVideoRoomPage>
       });
     }
 
-    Future<TaskSnapshot> waitForRecordingUpload(UploadTask uploadTask) async {
-      var lastPublishedProgress = -5;
-      TaskState? lastPublishedState;
-      Future<void> pendingProgressUpdate = Future<void>.value();
-      final progressSubscription = uploadTask.snapshotEvents.listen((snapshot) {
-        final totalBytes = snapshot.totalBytes;
-        final progress = totalBytes <= 0
-            ? 0
-            : ((snapshot.bytesTransferred * 100) / totalBytes)
-                  .clamp(0, 100)
-                  .round();
-
-        if (mounted) {
-          setState(() => _statusMessage = 'Uploading video... $progress%');
-        }
-
-        if (progress >= lastPublishedProgress + 5 ||
-            progress == 100 ||
-            snapshot.state != lastPublishedState) {
-          lastPublishedState = snapshot.state;
-          lastPublishedProgress = progress;
-          pendingProgressUpdate = pendingProgressUpdate
-              .catchError((Object error) {
-                debugPrint('Recording progress update failed: $error');
-              })
-              .then(
-                (_) => updateRecordedClass(<String, dynamic>{
-                  'upload_status': snapshot.state == TaskState.paused
-                      ? 'paused'
-                      : 'uploading',
-                  'upload_progress': progress,
-                  'upload_updated_at': DateTime.now().millisecondsSinceEpoch,
-                }),
-              );
-        }
-      });
-
-      try {
-        final job = RecordingUpload.jobs[recordedRef.key];
-        return await (job == null ? uploadTask : job.track(uploadTask));
-      } finally {
-        await progressSubscription.cancel();
-        // Finish queued progress writes before the caller writes the final
-        // ready/failed state, otherwise a late "uploading" update can win.
-        try {
-          await pendingProgressUpdate;
-        } catch (error) {
-          debugPrint('Recording progress update failed: $error');
-        }
-      }
-    }
-
-    Future<TaskSnapshot> retryRecordingUpload(
+    Future<void> uploadRecordingBytes(
       Reference storageRef,
       SettableMetadata metadata, {
       File? file,
     }) async {
-      Object? lastError;
-      // Configure retries before creating the task; native tasks capture this
-      // setting at creation time.
-      FirebaseStorage.instance.setMaxUploadRetryTime(_uploadRetryLimit);
-      for (var attempt = 1; attempt <= 3; attempt++) {
+      final job = RecordingUpload.jobs[recordedRef.key];
+      if (_recordingBytesUploaded) return;
+
+      // The final response may have been lost after Storage saved the object.
+      // Verify the recording ID and size before starting another transfer.
+      if (_recordingUploadAttempted) {
         try {
-          final snapshot = await waitForRecordingUpload(
-            file == null
-                ? storageRef.putBlob(_webRecordedBlob, metadata)
-                : storageRef.putFile(file, metadata),
+          final stored = await storageRef.getMetadata().timeout(
+            _recordingMetadataTimeout,
           );
-          if (snapshot.state == TaskState.success) return snapshot;
-          lastError = StateError(
-            'Storage upload ended in ${snapshot.state.name}',
-          );
-        } catch (error) {
-          lastError = error;
-          debugPrint('Recording upload attempt $attempt failed: $error');
-        }
-        if (attempt < 3) {
-          await updateRecordedClass(<String, dynamic>{
-            'upload_status': 'retrying',
-            'upload_error': lastError.toString(),
-            'upload_updated_at': DateTime.now().millisecondsSinceEpoch,
-          });
-          await Future<void>.delayed(Duration(seconds: attempt * 3));
+          if (stored.customMetadata?['recording_id'] == recordedRef.key &&
+              stored.size == fileSizeBytes) {
+            _recordingBytesUploaded = true;
+            job?.markBytesUploaded();
+            return;
+          }
+        } on FirebaseException catch (error) {
+          if (error.code != 'object-not-found') rethrow;
         }
       }
-      throw lastError ?? StateError('Recording upload failed');
+
+      FirebaseStorage.instance.setMaxUploadRetryTime(_uploadRetryLimit);
+      _recordingUploadAttempted = true;
+      final task = file == null
+          ? storageRef.putBlob(_webRecordedBlob, metadata)
+          : storageRef.putFile(file, metadata);
+
+      var lastPublishedProgress = -5;
+      TaskState? lastPublishedState;
+      var writingProgress = false;
+      final subscription = task.snapshotEvents.listen(
+        (snapshot) {
+          final progress = snapshot.totalBytes <= 0
+              ? 0
+              : (snapshot.bytesTransferred * 100 ~/ snapshot.totalBytes).clamp(
+                  0,
+                  100,
+                );
+          if (mounted) {
+            setState(() => _statusMessage = 'Uploading video... $progress%');
+          }
+
+          if (writingProgress ||
+              (progress < lastPublishedProgress + 5 &&
+                  snapshot.state == lastPublishedState)) {
+            return;
+          }
+          writingProgress = true;
+          lastPublishedState = snapshot.state;
+          lastPublishedProgress = progress;
+          // Issue writes directly in order. A disconnected RTDB socket must
+          // never delay a Storage task or queue progress behind its final state.
+          unawaited(
+            updateRecordedClass(<String, dynamic>{
+              'upload_status': snapshot.state == TaskState.paused
+                  ? 'paused'
+                  : 'uploading',
+              'upload_progress': progress,
+              'upload_updated_at': DateTime.now().millisecondsSinceEpoch,
+            }).whenComplete(() => writingProgress = false),
+          );
+        },
+        onError: (Object _) {
+          // The task future handles the same terminal error.
+        },
+      );
+
+      try {
+        final snapshot = await (job == null ? task : job.track(task));
+        if (snapshot.state != TaskState.success) {
+          throw StateError('Storage upload ended in ${snapshot.state.name}');
+        }
+        _recordingBytesUploaded = true;
+        job?.markBytesUploaded();
+      } finally {
+        await subscription.cancel();
+      }
     }
 
     Future<String> resolveDownloadUrl(Reference storageRef) async {
@@ -2903,28 +2942,29 @@ class _LiveVideoRoomPageState extends State<LiveVideoRoomPage>
     }
 
     try {
-      await recordedRef.update(<String, dynamic>{
-        'key': recordedRef.key,
-        'topic': widget.topic,
-        'subject_id': widget.subjectId,
-        'date': recordedAt,
-        'duration': durationText,
-        'thumbnail_color': Random().nextInt(0xFFFFFF),
-        'quality': _recordingQuality,
-        'width': _recordingWidth,
-        'height': _recordingHeight,
-        'max_frame_rate': _recordingMaxFrameRate,
-        'live_bandwidth_kbps': _callVideoMaxBitrate ~/ 1000,
-        'target_kb_per_minute': _recordingTargetKbPerMinute,
-        'has_shared_content': presentationEvents.isNotEmpty,
-        if (presentationEvents.isNotEmpty) ...<String, dynamic>{
-          'presentation_events': presentationEvents,
-          'presentation_version': 2,
-        },
-        'upload_status': 'preparing',
-        'upload_updated_at': DateTime.now().millisecondsSinceEpoch,
-      });
-      debugPrint('Initial metadata saved to recorded_classes');
+      if (!_recordingUploadAttempted) {
+        await updateRecordedClass(<String, dynamic>{
+          'key': recordedRef.key,
+          'topic': widget.topic,
+          'subject_id': widget.subjectId,
+          'date': recordedAt,
+          'duration': durationText,
+          'thumbnail_color': Random().nextInt(0xFFFFFF),
+          'quality': _recordingQuality,
+          'width': _recordingWidth,
+          'height': _recordingHeight,
+          'max_frame_rate': _recordingMaxFrameRate,
+          'live_bandwidth_kbps': _callVideoMaxBitrate ~/ 1000,
+          'target_kb_per_minute': _recordingTargetKbPerMinute,
+          'has_shared_content': presentationEvents.isNotEmpty,
+          if (presentationEvents.isNotEmpty) ...<String, dynamic>{
+            'presentation_events': presentationEvents,
+            'presentation_version': 2,
+          },
+          'upload_status': 'preparing',
+          'upload_updated_at': DateTime.now().millisecondsSinceEpoch,
+        }, required: true);
+      }
     } catch (e) {
       debugPrint('Failed to create recorded_classes metadata: $e');
       return false;
@@ -2980,20 +3020,23 @@ class _LiveVideoRoomPageState extends State<LiveVideoRoomPage>
         'recorded_mime_type': recordedMime,
       };
       customMetadata['uploaded_by_uid'] = authUid;
+      customMetadata['recording_id'] = recordedRef.key!;
 
-      await updateRecordedClass(<String, dynamic>{
-        'upload_status': 'uploading',
-        'storage_path': storagePath,
-        'file_size_bytes': fileSizeBytes,
-        'mime_type': recordedMime,
-        // An MP4 can play immediately on iPhone while its container is
-        // normalized in the background for reliable Android seeking. WebM is
-        // the only format that must wait for the compatible MP4.
-        'compatibility_status': requiresIOSConversion ? 'waiting' : 'ready',
-        'normalization_status': 'waiting',
-        'upload_progress': 0,
-        'upload_updated_at': DateTime.now().millisecondsSinceEpoch,
-      });
+      if (!_recordingUploadAttempted) {
+        await updateRecordedClass(<String, dynamic>{
+          'upload_status': 'uploading',
+          'storage_path': storagePath,
+          'file_size_bytes': fileSizeBytes,
+          'mime_type': recordedMime,
+          // An MP4 can play immediately on iPhone while its container is
+          // normalized in the background for reliable Android seeking. WebM is
+          // the only format that must wait for the compatible MP4.
+          'compatibility_status': requiresIOSConversion ? 'waiting' : 'ready',
+          'normalization_status': 'waiting',
+          'upload_progress': 0,
+          'upload_updated_at': DateTime.now().millisecondsSinceEpoch,
+        }, required: true);
+      }
 
       final metadata = SettableMetadata(
         contentType: recordedMime,
@@ -3001,29 +3044,34 @@ class _LiveVideoRoomPageState extends State<LiveVideoRoomPage>
       );
 
       try {
-        final snapshot = await retryRecordingUpload(storageRef, metadata);
-        if (snapshot.state == TaskState.success) {
-          videoUrl = await resolveDownloadUrl(storageRef);
-          uploadStatus = 'ready';
-          debugPrint('Video uploaded to Storage: $videoUrl');
-          await updateRecordedClass(<String, dynamic>{
-            'video_url': videoUrl,
-            'upload_status': uploadStatus,
-            'storage_path': storagePath,
-            'mime_type': recordedMime,
-            'upload_progress': 100,
-            'upload_updated_at': DateTime.now().millisecondsSinceEpoch,
-            'upload_error': null,
-          }, required: true);
-          _webRecordedBlob = null;
-          return true;
-        } else {
-          await markRecordingFailed(
-            'upload_failed',
-            'Storage upload task failed.',
-          );
-          return false;
-        }
+        await uploadRecordingBytes(storageRef, metadata);
+        videoUrl = await resolveDownloadUrl(storageRef);
+        uploadStatus = 'ready';
+        debugPrint('Video uploaded to Storage: $videoUrl');
+        final publishedAt = DateTime.now().millisecondsSinceEpoch;
+        // The normalizer can finish while a disconnected phone is waiting to
+        // publish. Preserve its playable URL and metadata on every retry.
+        final result = await recordedRef
+            .runTransaction((current) {
+              final row = current is Map
+                  ? Map<String, dynamic>.from(current)
+                  : <String, dynamic>{};
+              if (row['normalization_status'] != 'ready' ||
+                  row['video_url'] == null) {
+                row['video_url'] = videoUrl;
+                row['storage_path'] = storagePath;
+                row['mime_type'] = recordedMime;
+              }
+              row['upload_status'] = uploadStatus;
+              row['upload_progress'] = 100;
+              row['upload_updated_at'] = publishedAt;
+              row.remove('upload_error');
+              return Transaction.success(row);
+            }, applyLocally: false)
+            .timeout(_recordingMetadataTimeout);
+        if (!result.committed) throw StateError('Could not publish recording.');
+        _webRecordedBlob = null;
+        return true;
       } on FirebaseException catch (e) {
         await markRecordingFailed(
           'upload_failed',
@@ -3075,52 +3123,43 @@ class _LiveVideoRoomPageState extends State<LiveVideoRoomPage>
               'normalize_recording': 'false',
             };
             customMetadata['uploaded_by_uid'] = authUid;
+            customMetadata['recording_id'] = recordedRef.key!;
 
-            await updateRecordedClass(<String, dynamic>{
-              'upload_status': 'uploading',
-              'storage_path': storagePath,
-              'file_size_bytes': fileSizeBytes,
-              'upload_progress': 0,
-              'upload_updated_at': DateTime.now().millisecondsSinceEpoch,
-              'compatibility_status': 'ready',
-            });
+            if (!_recordingUploadAttempted) {
+              await updateRecordedClass(<String, dynamic>{
+                'upload_status': 'uploading',
+                'storage_path': storagePath,
+                'file_size_bytes': fileSizeBytes,
+                'upload_progress': 0,
+                'upload_updated_at': DateTime.now().millisecondsSinceEpoch,
+                'compatibility_status': 'ready',
+              }, required: true);
+            }
 
             final metadata = SettableMetadata(
               contentType: 'video/mp4',
               customMetadata: customMetadata,
             );
 
-            final snapshot = await retryRecordingUpload(
-              storageRef,
-              metadata,
-              file: file,
-            );
-            if (snapshot.state == TaskState.success) {
-              videoUrl = await resolveDownloadUrl(storageRef);
-              uploadStatus = 'ready';
-              debugPrint('Video uploaded to Storage: $videoUrl');
-              await updateRecordedClass(<String, dynamic>{
-                'upload_status': uploadStatus,
-                'video_url': videoUrl,
-                'storage_path': storagePath,
-                'file_size_bytes': fileSizeBytes,
-                'upload_error': null,
-                'mime_type': 'video/mp4',
-                'upload_progress': 100,
-                'upload_updated_at': DateTime.now().millisecondsSinceEpoch,
-              }, required: true);
+            await uploadRecordingBytes(storageRef, metadata, file: file);
+            videoUrl = await resolveDownloadUrl(storageRef);
+            uploadStatus = 'ready';
+            debugPrint('Video uploaded to Storage: $videoUrl');
+            await updateRecordedClass(<String, dynamic>{
+              'upload_status': uploadStatus,
+              'video_url': videoUrl,
+              'storage_path': storagePath,
+              'file_size_bytes': fileSizeBytes,
+              'upload_error': null,
+              'mime_type': 'video/mp4',
+              'upload_progress': 100,
+              'upload_updated_at': DateTime.now().millisecondsSinceEpoch,
+            }, required: true);
 
-              try {
-                await file.delete();
-              } catch (_) {}
-              return true;
-            } else {
-              final error =
-                  'Upload finished with state ${snapshot.state.name}.';
-              debugPrint('Recording upload failed: $error');
-              await markRecordingFailed('failed', error);
-              return false;
-            }
+            try {
+              await file.delete();
+            } catch (_) {}
+            return true;
           }
         } on FirebaseException catch (e) {
           final error = _formatFirebaseStorageError(e);
@@ -3182,6 +3221,17 @@ class _LiveVideoRoomPageState extends State<LiveVideoRoomPage>
       return;
     }
 
+    final renderer = _remoteRenderers.remove(peerId);
+    _remoteFirstFrameTimers.remove(peerId)?.cancel();
+    _remotePeersWithFirstFrame.remove(peerId);
+    if (renderer != null) {
+      await _detachRenderer(renderer);
+      try {
+        await renderer.dispose();
+      } catch (error, stackTrace) {
+        _reportNonFatalError('dispose remote renderer', error, stackTrace);
+      }
+    }
     await session.close();
 
     if (removeSignals) {
@@ -3189,18 +3239,6 @@ class _LiveVideoRoomPageState extends State<LiveVideoRoomPage>
         await _sessionSignalRef(peerId).remove();
       } catch (error, stackTrace) {
         _reportNonFatalError('remove peer signaling', error, stackTrace);
-      }
-    }
-
-    final renderer = _remoteRenderers.remove(peerId);
-    _remoteFirstFrameTimers.remove(peerId)?.cancel();
-    _remotePeersWithFirstFrame.remove(peerId);
-    if (renderer != null) {
-      try {
-        renderer.srcObject = null;
-        await renderer.dispose();
-      } catch (error, stackTrace) {
-        _reportNonFatalError('dispose remote renderer', error, stackTrace);
       }
     }
 
@@ -3219,106 +3257,115 @@ class _LiveVideoRoomPageState extends State<LiveVideoRoomPage>
     });
   }
 
-  Future<void> _cleanupRoomState({required bool removeLiveClass}) async {
-    if (_isCleaningUp) {
-      return;
+  Future<void> _detachRenderer(RTCVideoRenderer renderer) async {
+    try {
+      if (kIsWeb) {
+        renderer.srcObject = null;
+      } else {
+        await renderer.setSrcObject();
+      }
+    } catch (error, stackTrace) {
+      _reportNonFatalError('detach video renderer', error, stackTrace);
     }
+  }
 
+  Future<void> _detachVideoRenderers() async {
+    if (_renderersInitialized) await _detachRenderer(_localRenderer);
+    for (final renderer in _remoteRenderers.values.toList()) {
+      await _detachRenderer(renderer);
+    }
+  }
+
+  Future<void> _releaseLocalStream(MediaStream stream) async {
+    for (final track in stream.getTracks()) {
+      try {
+        await track.stop();
+      } catch (error, stackTrace) {
+        _reportNonFatalError('stop local track', error, stackTrace);
+      }
+    }
+    try {
+      await stream.dispose();
+    } catch (error, stackTrace) {
+      _reportNonFatalError('dispose local stream', error, stackTrace);
+    }
+  }
+
+  Future<void> _cleanupRoomState({required bool removeLiveClass}) async {
+    if (_isCleaningUp) return;
     _isCleaningUp = true;
-    _audioLevelTimer?.cancel();
-    _audioLevelTimer = null;
     final shouldMutateRoom = _hasClaimedSession;
 
+    _audioLevelTimer?.cancel();
+    _studentReconnectTimer?.cancel();
+    _participantHeartbeatTimer?.cancel();
+    _classEndConfirmationTimer?.cancel();
+    for (final timer in _remoteFirstFrameTimers.values) {
+      timer.cancel();
+    }
+    _remoteFirstFrameTimers.clear();
+    _remotePeersWithFirstFrame.clear();
+
     try {
-      await _stopLoopbackConnection();
-      _studentReconnectTimer?.cancel();
-      _studentReconnectTimer = null;
-      _participantHeartbeatTimer?.cancel();
-      _participantHeartbeatTimer = null;
-      _classEndConfirmationTimer?.cancel();
-      _classEndConfirmationTimer = null;
-      await _stopSharedDocumentActivity();
-      for (final timer in _remoteFirstFrameTimers.values) {
-        timer.cancel();
+      // The next call must not reuse the camera while the old renderers,
+      // encoders or WebRTC connections still own it.
+      try {
+        await _localMediaSetup;
+      } catch (error, stackTrace) {
+        _reportNonFatalError(
+          'finish interrupted media setup',
+          error,
+          stackTrace,
+        );
       }
-      _remoteFirstFrameTimers.clear();
-      _remotePeersWithFirstFrame.clear();
-      // 1. Cancel all Firebase listeners first
+      await _detachVideoRenderers();
+      await _stopTeacherRecording();
+      await _closeAllPeerSessions(removeSignals: false);
+      final localStream = _localStream;
+      _localStream = null;
+      _localVideoTrack = null;
+      _localAudioTrack = null;
+      if (localStream != null) await _releaseLocalStream(localStream);
+
+      if (_renderersInitialized) {
+        _renderersInitialized = false;
+        try {
+          await _localRenderer.dispose();
+        } catch (error, stackTrace) {
+          _reportNonFatalError('dispose local renderer', error, stackTrace);
+        }
+      }
+      if (shouldMutateRoom && WebRTC.platformIsAndroid) {
+        try {
+          await Helper.clearAndroidCommunicationDevice();
+        } catch (error, stackTrace) {
+          _reportNonFatalError(
+            'clear Android communication device',
+            error,
+            stackTrace,
+          );
+        }
+      }
+
+      await _stopSharedDocumentActivity();
       await _participantsSub?.cancel();
       _participantsSub = null;
       await _classStatusSub?.cancel();
       _classStatusSub = null;
       await _firebaseConnectionSub?.cancel();
       _firebaseConnectionSub = null;
-      await CallManager.endAcceptedCall();
+      if (shouldMutateRoom) await CallManager.endAcceptedCall();
 
-      // 2. Remove room state from database
       if (shouldMutateRoom) {
         if (removeLiveClass) {
-          await _liveClassRef.remove();
+          await _liveClassRef.remove().timeout(_roomCleanupTimeout);
         } else {
-          await _removeParticipantRegistrationIfCurrent();
+          await _removeParticipantRegistrationIfCurrent().timeout(
+            _roomCleanupTimeout,
+          );
           if (!widget.isTeacher) {
-            await _removeStudentSignalsIfCurrent();
+            await _removeStudentSignalsIfCurrent().timeout(_roomCleanupTimeout);
           }
-        }
-      }
-
-      // 3. Detach renderer sources BEFORE stopping tracks
-      //    (prevents rendering dead/closing tracks → native crash)
-      if (_renderersInitialized) {
-        _localRenderer.srcObject = null;
-        for (final renderer in _remoteRenderers.values) {
-          renderer.srcObject = null;
-        }
-      }
-
-      // 4. Stop all local tracks (releases camera & mic)
-      for (final track in _localStream?.getTracks() ?? <MediaStreamTrack>[]) {
-        try {
-          track.stop();
-        } catch (e) {
-          debugPrint('Track stop error: $e');
-        }
-      }
-      try {
-        _localStream?.dispose();
-      } catch (e) {
-        debugPrint('Stream dispose error: $e');
-      }
-      _localStream = null;
-      _localAudioTrack = null;
-      _localVideoTrack = null;
-
-      // Small delay to let native camera fully release
-      await Future<void>.delayed(const Duration(milliseconds: 200));
-
-      // 5. Close peer connections (tracks already stopped, safe now)
-      await _closeAllPeerSessions(removeSignals: false);
-
-      // 6. Dispose renderers (sources already null, safe to dispose)
-      if (_renderersInitialized) {
-        try {
-          await _localRenderer.dispose();
-        } catch (e) {
-          debugPrint('Local renderer dispose error: $e');
-        }
-        try {
-          for (final renderer in _remoteRenderers.values) {
-            await renderer.dispose();
-          }
-          _remoteRenderers.clear();
-        } catch (e) {
-          debugPrint('Remote renderers dispose error: $e');
-        }
-        _renderersInitialized = false;
-      }
-
-      if (WebRTC.platformIsAndroid) {
-        try {
-          await Helper.clearAndroidCommunicationDevice();
-        } catch (e) {
-          debugPrint('clearAndroidCommunicationDevice error: $e');
         }
       }
     } catch (error, stackTrace) {
@@ -3596,9 +3643,6 @@ class _LiveVideoRoomPageState extends State<LiveVideoRoomPage>
     _documentTransformationController.dispose();
     if (!_hasEndedCall) {
       unawaited(_cleanupRoomState(removeLiveClass: widget.isTeacher));
-      // Cleanup can wait on a lost network. The connection-specific database
-      // guards above keep a new page safe, so release the local route lock now.
-      _releaseSession();
     }
     super.dispose();
   }
@@ -6160,13 +6204,17 @@ class _PeerSession {
     remoteCandidatesSub = null;
 
     try {
-      await connection?.close();
+      await connection?.dispose();
     } catch (error) {
-      debugPrint('PeerConnection close error: $error');
+      debugPrint('PeerConnection dispose error: $error');
     }
 
     connection = null;
-    await fallbackRemoteStream?.dispose();
+    try {
+      await fallbackRemoteStream?.dispose();
+    } catch (error) {
+      debugPrint('Fallback remote stream dispose error: $error');
+    }
     fallbackRemoteStream = null;
     localAudioSender = null;
     localVideoSender = null;

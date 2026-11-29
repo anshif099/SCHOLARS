@@ -13,7 +13,7 @@ import 'package:web/web.dart' as web;
 
 void main() {
   test(
-    'web recording retains audio across pause and resume and excludes paused time',
+    'web recording retains audio and captures both camera tracks across a switch',
     () async {
       final context = web.AudioContext();
       final destination = context.createMediaStreamDestination();
@@ -55,8 +55,9 @@ void main() {
       for (final track in destination.stream.getAudioTracks().toDart) {
         stream.addTrack(track);
       }
+      var cameraColor = 'red';
       final drawing = Timer.periodic(const Duration(milliseconds: 60), (_) {
-        drawingContext.fillStyle = 'red'.toJS;
+        drawingContext.fillStyle = cameraColor.toJS;
         drawingContext.fillRect(0, 0, 160, 90);
       });
       final recorder = WebRecordingHelper();
@@ -70,6 +71,13 @@ void main() {
         await Future<void>.delayed(const Duration(seconds: 2));
         await recorder.setPaused(false);
         await expectLiveAudio('when recording resumes');
+        final frontTrack = stream.getVideoTracks().toDart.single;
+        frontTrack.stop();
+        stream.removeTrack(frontTrack);
+        cameraColor = 'blue';
+        stream.addTrack(
+          canvas.captureStream(15).getVideoTracks().toDart.single,
+        );
         await Future<void>.delayed(const Duration(milliseconds: 1500));
         final blob = await recorder.stop() as web.Blob;
         await expectLiveAudio('after recording stops');
@@ -121,14 +129,28 @@ void main() {
           expect(video.videoWidth, 160);
           expect(video.videoHeight, 90);
 
-          final lastFrame = Completer<void>();
+          final sample = web.HTMLCanvasElement()
+            ..width = 1
+            ..height = 1;
+          final pixel = sample.getContext('2d') as web.CanvasRenderingContext2D;
+          Uint8ClampedList sampleFrame() {
+            pixel.drawImage(video, 0, 0, 1, 1);
+            return pixel.getImageData(0, 0, 1, 1).data.toDart;
+          }
+
+          final front = sampleFrame();
+          expect(front[0], greaterThan(200));
+          expect(front[2], lessThan(50));
+
+          final seeked = Completer<void>();
           video.onseeked = ((web.Event event) {
-            if (!lastFrame.isCompleted) lastFrame.complete();
+            if (!seeked.isCompleted) seeked.complete();
           }).toJS;
           video.currentTime = audio.duration * 0.8;
-          await lastFrame.future.timeout(const Duration(seconds: 10));
-          expect(video.readyState, greaterThanOrEqualTo(2));
-          expect(video.currentTime, greaterThan(2));
+          await seeked.future.timeout(const Duration(seconds: 10));
+          final rear = sampleFrame();
+          expect(rear[2], greaterThan(200));
+          expect(rear[0], lessThan(50));
         } finally {
           video.src = '';
           video.load();

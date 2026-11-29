@@ -4,6 +4,7 @@ import 'package:firebase_database/firebase_database.dart';
 import 'package:firebase_storage/firebase_storage.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
 /// App-scoped ownership: navigating away from the call never cancels an upload.
@@ -45,10 +46,13 @@ class RecordingUpload extends ChangeNotifier {
   bool paused = false;
   bool running = false;
   bool failed = false;
+  bool bytesUploaded = false;
   int progress = 0;
 
   String get label => paused
       ? 'Upload paused ($progress%)'
+      : bytesUploaded && !completed
+      ? (failed ? 'Finishing failed. Tap Retry.' : 'Finishing upload…')
       : failed
       ? 'Upload failed — retry'
       : 'Uploading $progress%';
@@ -95,10 +99,18 @@ class RecordingUpload extends ChangeNotifier {
 
   Future<void> start() async {
     if (running) return;
+    paused = false;
     running = true;
     failed = false;
     completed = false;
     notifyListeners();
+    final lifecycle = kIsWeb
+        ? AppLifecycleListener(
+            onResume: () {
+              if (running) unawaited(_keepAlive(true));
+            },
+          )
+        : null;
     try {
       await _keepAlive(true);
     } catch (error) {
@@ -124,6 +136,7 @@ class RecordingUpload extends ChangeNotifier {
       failed = true;
       debugPrint('Background recording upload: $error');
     } finally {
+      lifecycle?.dispose();
       await connection.cancel();
       _task = null;
       running = false;
@@ -133,6 +146,7 @@ class RecordingUpload extends ChangeNotifier {
   }
 
   Future<void> togglePause() async {
+    if (!running || bytesUploaded) return;
     paused = !paused;
     await _syncTask();
     notifyListeners();
@@ -158,21 +172,33 @@ class RecordingUpload extends ChangeNotifier {
 
   Future<TaskSnapshot> track(UploadTask task) async {
     _task = task;
-    await _syncTask();
-    final subscription = task.snapshotEvents.listen((snapshot) {
-      progress = snapshot.totalBytes <= 0
-          ? 0
-          : (snapshot.bytesTransferred * 100 ~/ snapshot.totalBytes).clamp(
-              0,
-              100,
-            );
-      notifyListeners();
-    });
+    final subscription = task.snapshotEvents.listen(
+      (snapshot) {
+        progress = snapshot.totalBytes <= 0
+            ? 0
+            : (snapshot.bytesTransferred * 100 ~/ snapshot.totalBytes).clamp(
+                0,
+                100,
+              );
+        notifyListeners();
+      },
+      onError: (Object _) {
+        // The task future handles the same terminal error.
+      },
+    );
+    unawaited(_syncTask());
     try {
       return await task;
     } finally {
       await subscription.cancel();
       if (identical(_task, task)) _task = null;
     }
+  }
+
+  void markBytesUploaded() {
+    bytesUploaded = true;
+    paused = false;
+    progress = 100;
+    notifyListeners();
   }
 }

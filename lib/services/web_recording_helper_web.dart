@@ -22,8 +22,11 @@ class WebRecordingHelperImpl implements WebRecordingHelper {
   Completer<void>? _stopCompleter;
   Completer<void>? _pendingDataFlush;
   Timer? _dataFlushTimer;
-  web.Blob? _recordedBlob;
+  int _recordedSizeBytes = 0;
   String _actualMimeType = 'video/webm';
+  web.HTMLVideoElement? _cameraVideo;
+  web.MediaStreamTrack? _canvasTrack;
+  Timer? _cameraFrameTimer;
 
   web.AudioContext? _audioContext;
   web.MediaStreamAudioDestinationNode? _destination;
@@ -34,7 +37,101 @@ class WebRecordingHelperImpl implements WebRecordingHelper {
   String get recordedMimeType => _actualMimeType;
 
   @override
-  int get recordedSizeBytes => _recordedBlob?.size ?? 0;
+  int get recordedSizeBytes => _recordedSizeBytes;
+
+  Future<web.MediaStreamTrack> _captureCameraFrames(
+    web.MediaStream local,
+  ) async {
+    final video = web.HTMLVideoElement()
+      ..muted = true
+      ..playsInline = true;
+    video.style
+      ..position = 'fixed'
+      ..width = '1px'
+      ..height = '1px'
+      ..opacity = '0'
+      ..pointerEvents = 'none';
+    _cameraVideo = video;
+    web.document.body?.appendChild(video);
+
+    web.MediaStreamTrack? camera;
+    Future<void> playCamera(web.MediaStreamTrack track) async {
+      camera = track;
+      video.srcObject = web.MediaStream()..addTrack(track);
+      await video.play().toDart;
+    }
+
+    await playCamera(
+      local.getVideoTracks().toDart.first,
+    ).timeout(const Duration(seconds: 5));
+    final canvas = web.HTMLCanvasElement()
+      ..width = video.videoWidth
+      ..height = video.videoHeight;
+    if (canvas.width == 0 || canvas.height == 0) {
+      throw StateError('Camera did not provide recording frames.');
+    }
+    final context = canvas.getContext('2d') as web.CanvasRenderingContext2D;
+    final output = canvas.captureStream(30).getVideoTracks().toDart.single;
+    _canvasTrack = output;
+
+    void drawFrame() {
+      final tracks = local.getVideoTracks().toDart;
+      final track = tracks.isEmpty ? null : tracks.first;
+      if (track != null && track.id != camera?.id) {
+        // The room replaces its camera track in place. Keep the recorder's
+        // canvas track alive and rebind only the video feeding that canvas.
+        unawaited(
+          playCamera(track).catchError((Object error) {
+            if (camera?.id == track.id && video.paused) camera = null;
+          }),
+        );
+      }
+      final width = canvas.width.toDouble();
+      final height = canvas.height.toDouble();
+      context.fillStyle = '#000'.toJS;
+      context.fillRect(0, 0, width, height);
+      if (track == null ||
+          !track.enabled ||
+          track.muted ||
+          track.readyState != 'live' ||
+          video.readyState < 2 ||
+          video.videoWidth == 0 ||
+          video.videoHeight == 0) {
+        return;
+      }
+      final aspect = video.videoWidth / video.videoHeight;
+      final drawWidth = aspect > width / height ? width : height * aspect;
+      final drawHeight = drawWidth / aspect;
+      context.drawImage(
+        video,
+        (width - drawWidth) / 2,
+        (height - drawHeight) / 2,
+        drawWidth,
+        drawHeight,
+      );
+    }
+
+    drawFrame();
+    _cameraFrameTimer = Timer.periodic(
+      const Duration(milliseconds: 33),
+      (_) => drawFrame(),
+    );
+    return output;
+  }
+
+  void _releaseCameraFrames() {
+    _cameraFrameTimer?.cancel();
+    _cameraFrameTimer = null;
+    _canvasTrack?.stop();
+    _canvasTrack = null;
+    final video = _cameraVideo;
+    if (video != null) {
+      video.pause();
+      video.srcObject = null;
+      video.remove();
+    }
+    _cameraVideo = null;
+  }
 
   String _getSupportedMimeType() {
     // Prefer a standards-based H.264/AAC MP4. Safari/iPhone can always play
@@ -69,7 +166,7 @@ class WebRecordingHelperImpl implements WebRecordingHelper {
     List<dynamic>? remoteStreams,
   }) async {
     _chunks.clear();
-    _recordedBlob = null;
+    _recordedSizeBytes = 0;
     _nativeRecorder = null;
     _dataFlushTimer?.cancel();
     _dataFlushTimer = null;
@@ -80,103 +177,102 @@ class WebRecordingHelperImpl implements WebRecordingHelper {
 
     final mimeType = _getSupportedMimeType();
     _actualMimeType = mimeType;
+    if (stream is! MediaStreamWeb) {
+      throw StateError('Web recording requires a MediaStreamWeb.');
+    }
+    final localJsStream = stream.jsStream;
 
     try {
-      if (stream is MediaStreamWeb) {
-        final localJsStream = stream.jsStream;
+      // 1. Initialize AudioContext and Destination Node
+      final audioContext = web.AudioContext();
+      _audioContext = audioContext;
 
-        // 1. Initialize AudioContext and Destination Node
-        final audioContext = web.AudioContext();
-        _audioContext = audioContext;
+      // Do not start the recorder until the audio graph is live. Calling
+      // resume without awaiting it can create a valid video with silent
+      // audio on browsers that resume asynchronously (notably mobile).
+      await audioContext.resume().toDart;
+      if (audioContext.state != 'running') {
+        throw StateError('Web Audio did not enter the running state.');
+      }
 
-        // Do not start the recorder until the audio graph is live. Calling
-        // resume without awaiting it can create a valid video with silent
-        // audio on browsers that resume asynchronously (notably mobile).
-        await audioContext.resume().toDart;
-        if (audioContext.state != 'running') {
-          throw StateError('Web Audio did not enter the running state.');
-        }
+      final destination = audioContext.createMediaStreamDestination();
+      _destination = destination;
 
-        final destination = audioContext.createMediaStreamDestination();
-        _destination = destination;
+      // 2. Add local microphone to mixer
+      if (localJsStream.getAudioTracks().toDart.isNotEmpty) {
+        final localSource = audioContext.createMediaStreamSource(localJsStream);
+        localSource.connect(destination);
+        _sources.add(localSource);
+      }
 
-        // 2. Add local microphone to mixer
-        if (localJsStream.getAudioTracks().toDart.isNotEmpty) {
-          final localSource = audioContext.createMediaStreamSource(
-            localJsStream,
-          );
-          localSource.connect(destination);
-          _sources.add(localSource);
-        }
-
-        // 3. Add initial remote streams (students) to mixer
-        if (remoteStreams != null) {
-          for (final rs in remoteStreams) {
-            if (rs is MediaStreamWeb) {
-              final remoteJsStream = rs.jsStream;
-              if (remoteJsStream.getAudioTracks().toDart.isNotEmpty) {
-                try {
-                  final remoteSource = audioContext.createMediaStreamSource(
-                    remoteJsStream,
-                  );
-                  remoteSource.connect(destination);
-                  _sources.add(remoteSource);
-                  _mixedRemoteStreamIds.add(rs.id);
-                } catch (e) {
-                  // ignore: avoid_print
-                  print('Error mixing initial remote audio stream: $e');
-                }
+      // 3. Add initial remote streams (students) to mixer
+      if (remoteStreams != null) {
+        for (final rs in remoteStreams) {
+          if (rs is MediaStreamWeb) {
+            final remoteJsStream = rs.jsStream;
+            if (remoteJsStream.getAudioTracks().toDart.isNotEmpty) {
+              try {
+                final remoteSource = audioContext.createMediaStreamSource(
+                  remoteJsStream,
+                );
+                remoteSource.connect(destination);
+                _sources.add(remoteSource);
+                _mixedRemoteStreamIds.add(rs.id);
+              } catch (e) {
+                // ignore: avoid_print
+                print('Error mixing initial remote audio stream: $e');
               }
             }
           }
         }
-
-        // 4. Create combined MediaStream containing local video and mixed audio
-        final mixedJsStream = web.MediaStream();
-
-        // Add local video tracks
-        for (final track in localJsStream.getVideoTracks().toDart) {
-          mixedJsStream.addTrack(track);
-        }
-
-        // Add mixed audio tracks from destination node
-        for (final track in destination.stream.getAudioTracks().toDart) {
-          mixedJsStream.addTrack(track);
-        }
-
-        // Wrap the native mixed jsStream back to MediaStreamWeb
-        final mixedStreamWeb = MediaStreamWeb(mixedJsStream, 'local');
-
-        _startNativeRecorder(mixedStreamWeb.jsStream, mimeType);
-      } else {
-        // Fallback to recording local stream only if stream is not MediaStreamWeb
-        throw StateError('Web recording requires a MediaStreamWeb.');
       }
     } catch (e) {
       // ignore: avoid_print
       print('Error starting web recording with audio mixing: $e');
-      // Fallback
-      try {
-        if (stream is MediaStreamWeb) {
-          for (final source in _sources) {
-            try {
-              source.disconnect();
-            } catch (_) {}
-          }
-          _sources.clear();
-          try {
-            _audioContext?.close();
-          } catch (_) {}
-          _audioContext = null;
-          _destination = null;
-          _startNativeRecorder(stream.jsStream, mimeType);
-        } else {
-          rethrow;
-        }
-      } catch (_) {
-        rethrow;
-      }
+      _releaseAudioMixer();
     }
+
+    try {
+      final videoTrack = await _captureCameraFrames(localJsStream);
+      web.MediaStream recordingStream(web.MediaStream audio) {
+        final combined = web.MediaStream()..addTrack(videoTrack);
+        for (final track in audio.getAudioTracks().toDart) {
+          combined.addTrack(track);
+        }
+        return combined;
+      }
+
+      final mixedAudio = _destination?.stream;
+      try {
+        _startNativeRecorder(
+          recordingStream(mixedAudio ?? localJsStream),
+          mimeType,
+        );
+      } catch (_) {
+        if (mixedAudio == null) rethrow;
+        _releaseAudioMixer();
+        _startNativeRecorder(recordingStream(localJsStream), mimeType);
+      }
+    } catch (_) {
+      _nativeRecorder = null;
+      _releaseCameraFrames();
+      _releaseAudioMixer();
+      rethrow;
+    }
+  }
+
+  void _releaseAudioMixer() {
+    for (final source in _sources) {
+      try {
+        source.disconnect();
+      } catch (_) {}
+    }
+    _sources.clear();
+    try {
+      _audioContext?.close();
+    } catch (_) {}
+    _audioContext = null;
+    _destination = null;
   }
 
   void _startNativeRecorder(web.MediaStream stream, String mimeType) {
@@ -318,22 +414,9 @@ class WebRecordingHelperImpl implements WebRecordingHelper {
       print('Error stopping web media recorder: $e');
     }
 
-    // Clean up Web Audio API nodes to release resources and stop listeners
-    for (final src in _sources) {
-      try {
-        src.disconnect();
-      } catch (_) {}
-    }
-    _sources.clear();
-
-    if (_audioContext != null) {
-      try {
-        _audioContext!.close();
-      } catch (_) {}
-      _audioContext = null;
-    }
-    _destination = null;
+    _releaseAudioMixer();
     _nativeRecorder = null;
+    _releaseCameraFrames();
 
     if (_chunks.isEmpty) return null;
 
@@ -341,12 +424,13 @@ class WebRecordingHelperImpl implements WebRecordingHelper {
       // Keep the result as a browser Blob. Converting a long video to
       // Uint8List duplicates the complete recording in memory and can crash
       // mobile Safari while the class is ending.
-      _recordedBlob = web.Blob(
+      final blob = web.Blob(
         _chunks.toJS,
         web.BlobPropertyBag(type: _actualMimeType),
       );
       _chunks.clear();
-      return _recordedBlob;
+      _recordedSizeBytes = blob.size;
+      return blob;
     } catch (e) {
       // ignore: avoid_print
       print('Error finalizing recorded chunks: $e');
