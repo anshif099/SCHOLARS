@@ -6,6 +6,14 @@ import 'package:dart_webrtc/dart_webrtc.dart';
 import 'package:dart_webrtc/src/media_stream_impl.dart';
 import 'web_recording_helper.dart';
 
+Future<List<int>> readRecordingChunk(dynamic blob, int start, int end) async {
+  final buffer = await (blob as web.Blob)
+      .slice(start, end)
+      .arrayBuffer()
+      .toDart;
+  return buffer.toDart.asUint8List();
+}
+
 WebRecordingHelper getHelper() => WebRecordingHelperImpl();
 
 class WebRecordingHelperImpl implements WebRecordingHelper {

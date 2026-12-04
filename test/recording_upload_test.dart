@@ -1,39 +1,6 @@
 import 'dart:async';
-import 'package:firebase_storage/firebase_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:scholars/services/recording_upload.dart';
-
-class TestSnapshot extends Fake implements TaskSnapshot {
-  @override
-  int get totalBytes => 100;
-  @override
-  int get bytesTransferred => 47;
-}
-
-class TestUploadTask extends Fake implements UploadTask {
-  final completed = Completer<TaskSnapshot>();
-  final events = StreamController<TaskSnapshot>.broadcast();
-  bool isPaused = false;
-  @override
-  Stream<TaskSnapshot> get snapshotEvents => events.stream;
-  @override
-  Future<bool> pause() async {
-    isPaused = true;
-    return true;
-  }
-
-  @override
-  Future<bool> resume() async {
-    isPaused = false;
-    return true;
-  }
-
-  @override
-  Future<S> then<S>(
-    FutureOr<S> Function(TaskSnapshot) onValue, {
-    Function? onError,
-  }) => completed.future.then(onValue, onError: onError);
-}
 
 Future<void> flush() async {
   for (var i = 0; i < 10; i++) {
@@ -48,7 +15,7 @@ void main() {
     'database disconnect does not pause or restart the storage upload',
     () async {
       final network = StreamController<bool>.broadcast();
-      final task = TestUploadTask();
+      final transfer = Completer<void>();
       var saves = 0;
       final foreground = <bool>[];
       late RecordingUpload job;
@@ -56,7 +23,7 @@ void main() {
         'recording',
         () async {
           saves++;
-          await job.track(task);
+          await transfer.future;
           return true;
         },
         connections: network.stream,
@@ -67,36 +34,35 @@ void main() {
       RecordingUpload.jobs[job.id] = job;
       final finished = job.start();
       await flush();
-      task.events.add(TestSnapshot());
+      job.setProgress(47);
       await flush();
       expect(job.progress, 47);
       network.add(false);
       await flush();
-      expect(task.isPaused, isFalse);
+      expect(job.pauseSignal, isNull);
       expect(job.label, 'Uploading 47%');
       network.add(true);
       await flush();
-      expect(task.isPaused, isFalse);
+      expect(job.pauseSignal, isNull);
       expect(saves, 1);
-      task.completed.complete(TestSnapshot());
+      transfer.complete();
       await finished;
       expect(RecordingUpload.jobs, isEmpty);
       expect(job.completed, isTrue);
       expect(job.progress, 100);
       expect(foreground, [true, false]);
-      await task.events.close();
       await network.close();
     },
   );
 
   test('manual pause survives reconnect until teacher continues', () async {
     final network = StreamController<bool>.broadcast();
-    final task = TestUploadTask();
+    final transfer = Completer<void>();
     late RecordingUpload job;
     job = RecordingUpload.forTesting(
       'recording',
       () async {
-        await job.track(task);
+        await transfer.future;
         return true;
       },
       connections: network.stream,
@@ -109,12 +75,11 @@ void main() {
     network.add(false);
     network.add(true);
     await flush();
-    expect(task.isPaused, isTrue);
+    expect(job.pauseSignal, isNotNull);
     await job.togglePause();
-    expect(task.isPaused, isFalse);
-    task.completed.complete(TestSnapshot());
+    expect(job.pauseSignal, isNull);
+    transfer.complete();
     await finished;
-    await task.events.close();
     await network.close();
   });
 
@@ -150,7 +115,7 @@ void main() {
   );
 
   test('retry after a publish failure keeps the completed transfer', () async {
-    final task = TestUploadTask();
+    final transfer = Completer<void>();
     var transfers = 0;
     var publishingAttempts = 0;
     final publishRetry = Completer<bool>();
@@ -160,7 +125,7 @@ void main() {
       () async {
         if (!job.bytesUploaded) {
           transfers++;
-          await job.track(task);
+          await transfer.future;
           job.markBytesUploaded();
         }
         publishingAttempts++;
@@ -171,7 +136,7 @@ void main() {
     );
     final run = job.start();
     await flush();
-    task.completed.complete(TestSnapshot());
+    transfer.complete();
     await run;
     expect(job.label, 'Finishing failed. Tap Retry.');
     expect(job.progress, 100);
@@ -186,16 +151,15 @@ void main() {
     expect(transfers, 1);
     expect(publishingAttempts, 2);
     expect(job.completed, isTrue);
-    await task.events.close();
   });
 
   test('a failed Storage task moves the job to a retryable state', () async {
-    final task = TestUploadTask();
+    final transfer = Completer<void>();
     late RecordingUpload job;
     job = RecordingUpload.forTesting(
       'recording',
       () async {
-        await job.track(task);
+        await transfer.future;
         return true;
       },
       connections: const Stream.empty(),
@@ -204,12 +168,10 @@ void main() {
     final run = job.start();
     await flush();
     final error = StateError('Connection lost');
-    task.events.addError(error);
-    task.completed.completeError(error);
+    transfer.completeError(error);
     await run;
     expect(job.failed, isTrue);
     expect(job.running, isFalse);
     expect(job.bytesUploaded, isFalse);
-    await task.events.close();
   });
 }

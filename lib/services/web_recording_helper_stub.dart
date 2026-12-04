@@ -1,5 +1,8 @@
 import 'web_recording_helper.dart';
 
+Future<List<int>> readRecordingChunk(dynamic blob, int start, int end) =>
+    throw UnsupportedError('Recording blobs are only available on web.');
+
 WebRecordingHelper getHelper() => StubWebRecordingHelper();
 
 class StubWebRecordingHelper implements WebRecordingHelper {

@@ -12,6 +12,14 @@ import 'package:scholars/services/web_recording_helper.dart';
 import 'package:web/web.dart' as web;
 
 void main() {
+  test('upload reads only the requested range of the recording blob', () async {
+    final data = Uint8List.fromList([10, 20, 30, 40, 50]);
+    final blob = web.Blob(<JSAny>[data.toJS].toJS);
+
+    expect(await WebRecordingHelper.readChunk(blob, 1, 4), [20, 30, 40]);
+    expect(await WebRecordingHelper.readChunk(blob, 5, 5), isEmpty);
+  });
+
   test(
     'web recording retains audio and captures both camera tracks across a switch',
     () async {

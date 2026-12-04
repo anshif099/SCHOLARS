@@ -8,6 +8,9 @@ abstract class WebRecordingHelper {
 
   int get recordedSizeBytes;
 
+  static Future<List<int>> readChunk(dynamic blob, int start, int end) =>
+      readRecordingChunk(blob, start, end);
+
   Future<void> start(
     dynamic mediaRecorder,
     dynamic stream, {

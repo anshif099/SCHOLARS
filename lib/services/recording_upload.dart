@@ -1,7 +1,6 @@
 import 'dart:async';
 
 import 'package:firebase_database/firebase_database.dart';
-import 'package:firebase_storage/firebase_storage.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -27,7 +26,6 @@ class RecordingUpload extends ChangeNotifier {
 
   final Stream<bool> Function() _connections;
   final Future<void> Function(bool) _keepAlive;
-  Future<void> _taskChanges = Future<void>.value();
 
   static final Map<String, RecordingUpload> jobs = {};
   static final recent = ValueNotifier<List<RecordingUpload>>([]);
@@ -41,13 +39,16 @@ class RecordingUpload extends ChangeNotifier {
   );
   final String id;
   final Future<bool> Function() _save;
-  UploadTask? _task;
   bool online = true;
   bool paused = false;
   bool running = false;
   bool failed = false;
   bool bytesUploaded = false;
+  bool reconnecting = false;
   int progress = 0;
+  Completer<void>? _pausedUntil;
+
+  Future<void>? get pauseSignal => _pausedUntil?.future;
 
   String get label => paused
       ? 'Upload paused ($progress%)'
@@ -55,6 +56,8 @@ class RecordingUpload extends ChangeNotifier {
       ? (failed ? 'Finishing failed. Tap Retry.' : 'Finishing upload…')
       : failed
       ? 'Upload failed — retry'
+      : reconnecting
+      ? 'Reconnecting ($progress% uploaded)'
       : 'Uploading $progress%';
 
   static RecordingUpload enqueue(
@@ -138,7 +141,9 @@ class RecordingUpload extends ChangeNotifier {
     } finally {
       lifecycle?.dispose();
       await connection.cancel();
-      _task = null;
+      _releasePause();
+      paused = false;
+      reconnecting = false;
       running = false;
       notifyListeners();
       if (!jobs.values.any((job) => job.running)) await _keepAlive(false);
@@ -148,57 +153,36 @@ class RecordingUpload extends ChangeNotifier {
   Future<void> togglePause() async {
     if (!running || bytesUploaded) return;
     paused = !paused;
-    await _syncTask();
-    notifyListeners();
-  }
-
-  Future<void> _syncTask() {
-    // Serialize network changes and button taps so a late pause cannot undo resume.
-    _taskChanges = _taskChanges.then((_) async {
-      final task = _task;
-      if (task == null) return;
-      try {
-        if (paused) {
-          await task.pause();
-        } else {
-          await task.resume();
-        }
-      } catch (error) {
-        debugPrint('Upload pause/resume: $error');
-      }
-    });
-    return _taskChanges;
-  }
-
-  Future<TaskSnapshot> track(UploadTask task) async {
-    _task = task;
-    final subscription = task.snapshotEvents.listen(
-      (snapshot) {
-        progress = snapshot.totalBytes <= 0
-            ? 0
-            : (snapshot.bytesTransferred * 100 ~/ snapshot.totalBytes).clamp(
-                0,
-                100,
-              );
-        notifyListeners();
-      },
-      onError: (Object _) {
-        // The task future handles the same terminal error.
-      },
-    );
-    unawaited(_syncTask());
-    try {
-      return await task;
-    } finally {
-      await subscription.cancel();
-      if (identical(_task, task)) _task = null;
+    if (paused) {
+      _pausedUntil = Completer<void>();
+    } else {
+      _releasePause();
     }
+    notifyListeners();
   }
 
   void markBytesUploaded() {
     bytesUploaded = true;
     paused = false;
+    _releasePause();
     progress = 100;
     notifyListeners();
+  }
+
+  void setProgress(int value) {
+    if (progress == value) return;
+    progress = value;
+    notifyListeners();
+  }
+
+  void setReconnecting(bool value) {
+    if (reconnecting == value) return;
+    reconnecting = value;
+    notifyListeners();
+  }
+
+  void _releasePause() {
+    _pausedUntil?.complete();
+    _pausedUntil = null;
   }
 }

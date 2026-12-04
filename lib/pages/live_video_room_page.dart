@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:ui';
 
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_database/firebase_database.dart';
 import 'package:firebase_storage/firebase_storage.dart';
 import 'package:flutter/foundation.dart';
@@ -20,6 +21,7 @@ import '../services/web_recording_helper.dart';
 
 import '../services/firebase_upload_auth_service.dart';
 import '../services/recording_upload.dart';
+import '../services/resumable_recording_transfer.dart';
 import '../services/call_manager.dart';
 import '../services/live_class_lifecycle_policy.dart';
 import '../services/live_class_media_policy.dart';
@@ -81,7 +83,6 @@ class _LiveVideoRoomPageState extends State<LiveVideoRoomPage>
   // comfortably above the native worst case, especially for long classes.
   static const Duration _recorderStopTimeout = Duration(seconds: 30);
   static const Duration _roomCleanupTimeout = Duration(seconds: 6);
-  static const Duration _uploadRetryLimit = Duration(minutes: 5);
   static const Duration _recordingMetadataTimeout = Duration(seconds: 30);
   static const Duration _studentReconnectDelay = Duration(seconds: 2);
   static const Duration _studentConnectTimeout = Duration(seconds: 12);
@@ -222,6 +223,7 @@ class _LiveVideoRoomPageState extends State<LiveVideoRoomPage>
   RTCPeerConnection? _loopbackConnectionB;
   dynamic _webRecordedBlob;
   bool _recordingUploadAttempted = false;
+  ResumableRecordingTransfer? _recordingTransfer;
   bool _recordingBytesUploaded = false;
   final _webRecordingHelper = WebRecordingHelper();
 
@@ -2227,6 +2229,7 @@ class _LiveVideoRoomPageState extends State<LiveVideoRoomPage>
       _recordingPausedDuration = Duration.zero;
       _recordingFinalized = false;
       _recordingUploadAttempted = false;
+      _recordingTransfer = null;
       _recordingBytesUploaded = false;
       _recordingFinalizationError = null;
       _recordedClassRef = null;
@@ -2839,7 +2842,7 @@ class _LiveVideoRoomPageState extends State<LiveVideoRoomPage>
         'upload_error': uploadError,
         'file_size_bytes': ?fileSizeBytes,
         'storage_path': ?storagePath,
-        'upload_progress': 0,
+        'upload_progress': RecordingUpload.jobs[recordedRef.key]?.progress ?? 0,
         'upload_updated_at': DateTime.now().millisecondsSinceEpoch,
       });
     }
@@ -2852,79 +2855,77 @@ class _LiveVideoRoomPageState extends State<LiveVideoRoomPage>
       final job = RecordingUpload.jobs[recordedRef.key];
       if (_recordingBytesUploaded) return;
 
-      // The final response may have been lost after Storage saved the object.
-      // Verify the recording ID and size before starting another transfer.
-      if (_recordingUploadAttempted) {
+      final size = fileSizeBytes!;
+      final jobMetadata = metadata.customMetadata!;
+      Future<bool> isAlreadyStored() async {
         try {
           final stored = await storageRef.getMetadata().timeout(
             _recordingMetadataTimeout,
           );
-          if (stored.customMetadata?['recording_id'] == recordedRef.key &&
-              stored.size == fileSizeBytes) {
-            _recordingBytesUploaded = true;
-            job?.markBytesUploaded();
-            return;
-          }
+          return stored.customMetadata?['recording_id'] == recordedRef.key &&
+              stored.size == size;
         } on FirebaseException catch (error) {
           if (error.code != 'object-not-found') rethrow;
+          return false;
         }
       }
 
-      FirebaseStorage.instance.setMaxUploadRetryTime(_uploadRetryLimit);
-      _recordingUploadAttempted = true;
-      final task = file == null
-          ? storageRef.putBlob(_webRecordedBlob, metadata)
-          : storageRef.putFile(file, metadata);
-
-      var lastPublishedProgress = -5;
-      TaskState? lastPublishedState;
-      var writingProgress = false;
-      final subscription = task.snapshotEvents.listen(
-        (snapshot) {
-          final progress = snapshot.totalBytes <= 0
-              ? 0
-              : (snapshot.bytesTransferred * 100 ~/ snapshot.totalBytes).clamp(
-                  0,
-                  100,
-                );
-          if (mounted) {
-            setState(() => _statusMessage = 'Uploading video... $progress%');
-          }
-
-          if (writingProgress ||
-              (progress < lastPublishedProgress + 5 &&
-                  snapshot.state == lastPublishedState)) {
-            return;
-          }
-          writingProgress = true;
-          lastPublishedState = snapshot.state;
-          lastPublishedProgress = progress;
-          // Issue writes directly in order. A disconnected RTDB socket must
-          // never delay a Storage task or queue progress behind its final state.
-          unawaited(
-            updateRecordedClass(<String, dynamic>{
-              'upload_status': snapshot.state == TaskState.paused
-                  ? 'paused'
-                  : 'uploading',
-              'upload_progress': progress,
-              'upload_updated_at': DateTime.now().millisecondsSinceEpoch,
-            }).whenComplete(() => writingProgress = false),
-          );
-        },
-        onError: (Object _) {
-          // The task future handles the same terminal error.
-        },
-      );
-
+      final blob = _webRecordedBlob;
+      final handle = await file?.open();
       try {
-        final snapshot = await (job == null ? task : job.track(task));
-        if (snapshot.state != TaskState.success) {
-          throw StateError('Storage upload ended in ${snapshot.state.name}');
-        }
+        final transfer = _recordingTransfer ??= ResumableRecordingTransfer(
+          bucket: storageRef.bucket,
+          path: storageRef.fullPath,
+          size: size,
+          contentType: metadata.contentType!,
+          metadata: jobMetadata,
+          getToken: () async {
+            final user = FirebaseAuth.instance.currentUser;
+            if (user?.uid != jobMetadata['uploaded_by_uid']) return null;
+            return user?.getIdToken();
+          },
+          isAlreadyStored: isAlreadyStored,
+        );
+        _recordingUploadAttempted = true;
+        var lastPublishedProgress = job?.progress ?? 0;
+        var writingProgress = false;
+        await transfer.run(
+          readChunk: (start, end) async {
+            if (handle == null) {
+              return WebRecordingHelper.readChunk(blob, start, end);
+            }
+            await handle.setPosition(start);
+            return handle.read(end - start);
+          },
+          pauseSignal: () => job?.pauseSignal,
+          onRetry: (retrying) => job?.setReconnecting(retrying),
+          onProgress: (bytes) {
+            final progress = (bytes * 100 ~/ size).clamp(0, 99);
+            job?.setProgress(progress);
+            if (mounted) {
+              setState(() => _statusMessage = 'Uploading video... $progress%');
+            }
+            if (writingProgress ||
+                (progress >= lastPublishedProgress &&
+                    progress < lastPublishedProgress + 5)) {
+              return;
+            }
+            writingProgress = true;
+            lastPublishedProgress = progress;
+            unawaited(
+              updateRecordedClass(<String, dynamic>{
+                'upload_status': 'uploading',
+                'upload_progress': progress,
+                'upload_updated_at': DateTime.now().millisecondsSinceEpoch,
+              }).whenComplete(() => writingProgress = false),
+            );
+          },
+        );
         _recordingBytesUploaded = true;
+        _recordingTransfer = null;
         job?.markBytesUploaded();
       } finally {
-        await subscription.cancel();
+        await handle?.close();
       }
     }
 
