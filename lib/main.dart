@@ -113,7 +113,7 @@ class _AuthGateState extends State<_AuthGate> {
   bool _isLoading = true;
   Widget? _homePage;
   bool _loginCheckDone = false;
-  final Set<String> _openedLiveClassKeys = <String>{};
+  final Set<String> _openingOrActiveLiveClassIds = <String>{};
 
   @override
   void initState() {
@@ -309,39 +309,37 @@ class _AuthGateState extends State<_AuthGate> {
     final topic = extra['topic']?.toString() ?? 'Live Class';
     if (classId == null || classId.isEmpty) return;
 
-    final startedAt = extra['startedAt']?.toString();
-    final liveKey = startedAt == null || startedAt.isEmpty
-        ? classId
-        : '$classId:$startedAt';
-    if (_openedLiveClassKeys.contains(liveKey)) {
+    if (!_openingOrActiveLiveClassIds.add(classId)) {
       return;
     }
 
-    final studentIdentity = await _loadCurrentStudentIdentity();
+    try {
+      final studentIdentity = await _loadCurrentStudentIdentity();
 
-    // A CallKit accept can arrive while a cold-started app is still restoring
-    // login state. Wait for the navigator instead of consuming the call and
-    // silently dropping the only accept event.
-    while (mounted && (!_loginCheckDone || navigatorKey.currentState == null)) {
-      await Future<void>.delayed(const Duration(milliseconds: 100));
-    }
-    if (!mounted) return;
+      // A CallKit accept can arrive before login and navigation are ready.
+      while (mounted &&
+          (!_loginCheckDone || navigatorKey.currentState == null)) {
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+      }
+      if (!mounted) return;
 
-    final nav = navigatorKey.currentState;
-    if (nav == null) return;
-    if (!_openedLiveClassKeys.add(liveKey)) return;
+      final nav = navigatorKey.currentState;
+      if (nav == null) return;
 
-    nav.push(
-      MaterialPageRoute(
-        builder: (_) => LiveVideoRoomPage(
-          isTeacher: false,
-          classId: classId,
-          topic: topic,
-          participantId: studentIdentity['id'],
-          participantName: studentIdentity['name'],
+      await nav.push<void>(
+        MaterialPageRoute<void>(
+          builder: (_) => LiveVideoRoomPage(
+            isTeacher: false,
+            classId: classId,
+            topic: topic,
+            participantId: studentIdentity['id'],
+            participantName: studentIdentity['name'],
+          ),
         ),
-      ),
-    );
+      );
+    } finally {
+      _openingOrActiveLiveClassIds.remove(classId);
+    }
   }
 
   Future<Map<String, String?>> _loadCurrentStudentIdentity() async {
